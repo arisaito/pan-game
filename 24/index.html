@@ -64,7 +64,8 @@ const CFG = {
   moveX: 7.6, moveZ: 4.3,       // 左スティックで動かせる範囲（左右の箱まで届く）
   homeZ: 0.2,                   // 手の基本の位置（手前寄り）
   yLow: 0.55, yRest: 1.6, yHigh: 6.0, // いちばん低い／始まりの高さ／いちばん高い
-  upSpeed: 55, downSpeed: 55,   // RT／LTを押しこんだ時に、高くなる／低くなる速さ（叩きつけもこの速さ。離すと、その高さで止まる）
+  upSpeed: 20, downSpeed: 20,   // RT／LTを押しこんだ時に、高くなる／低くなる速さ（離すと、その高さで止まる）
+  slamDown: 55,                 // 生地をつかんでいる時に、LTで下がる速さ（叩きつけ）
   slamOn: true,                 // 叩きつけ（持ち上げて、勢いよく下ろす）でも、こねが進む
   handK: 55, handD: 11,         // 手が狙った位置へ向かうバネ（重さ・遅れ）
   bendSpeed: 7,                 // 指が曲がる・のびる速さ
@@ -84,7 +85,9 @@ const CFG = {
   armSag: 0.8,                  // 重さで垂れる量
   // 調味料（まな板の左右の箱）
   boxX: 6.95, boxZ: [-2.2, 0.2], boxW: 1.7, // 箱の位置（左右／奥・手前）・大きさ
-  boxReach: 1.7,                // 箱からこの距離（上から見て）でつまむと、手が箱へ下りて調味料をつまむ
+  boxY: 2.0,                    // 箱のふちの高さ（まな板より上。手を上げないとつまめず、下げないと生地にふれない）
+  boxBelow: 0.75, boxAbove: 3.2, // 手が、箱のふちからこれだけ下（箱に重なる高さ）〜上の間にあれば、つまめる
+  boxReach: 1.2,                // 箱の端からこの距離（上から見て。手首から指先までのどこか）でつまむと、手が箱へ下りて調味料をつまむ
   boxDip: 0.45,                 // 箱へ下りている時間
   speckOut: 0.46,               // 粒を生地の表面へ出す量
   touchR: 0.6,                  // つまんだ調味料が、生地にこの近さまで来たら加わる
@@ -474,9 +477,9 @@ function updateHand(dt) {
   }
   const tx = hand.tx, tz = hand.tz;
   // 高さ：RTを押している間だけ高く、LTを押している間だけ低くなる。離すと、その高さで止まる
-  const up = THREE.MathUtils.clamp(inp.up, -1, 1), upA = Math.sign(up) * Math.pow(Math.abs(up), 2); // 浅く押すとゆっくり
+  const up = THREE.MathUtils.clamp(inp.up, -1, 1), upA = Math.sign(up) * Math.pow(Math.abs(up), 1.5); // 浅く押すとゆっくり
   if (hand.lockDown && up > -0.15) hand.lockDown = false; // 叩きつけた後は、LTを一度離すまで下がらない
-  if (!hand.pinched && !(hand.lockDown && up < 0)) hand.h = THREE.MathUtils.clamp(hand.h + upA * (up > 0 ? CFG.upSpeed : CFG.downSpeed) * dt, CFG.yLow, CFG.yHigh);
+  if (!hand.pinched && !(hand.lockDown && up < 0)) hand.h = THREE.MathUtils.clamp(hand.h + upA * (up > 0 ? CFG.upSpeed : hand.grabbed ? CFG.slamDown : CFG.downSpeed) * dt, CFG.yLow, CFG.yHigh);
   const ty = hand.h;
   // 高さは、手の真下のまな板の面からはかる（まな板が傾いて低くなった所にも手が届く）
   const baseY = Math.abs(tx) < CFG.BW && Math.abs(tz) < CFG.BD ? boardY(hand.pos.x, hand.pos.z) : 0;
@@ -485,7 +488,7 @@ function updateHand(dt) {
   hand.twist = hand.pinched ? THREE.MathUtils.clamp(inp.lx + inp.rx + (hand.twistDbg || 0), -1, 1) : 0;
   let gx = tx, gy = ty + baseY, gz = tz;
   if (window.__tgt) [gx, gy, gz] = window.__tgt; // （確認用）
-  if (hand.dip) { const b = hand.dip.box; gx = hand.pos.x + (b.x - pinchPt.x); gy = hand.pos.y + (0.35 - pinchPt.y); gz = hand.pos.z + (b.z - pinchPt.z); } // 箱へ下りる
+  if (hand.dip) { const b = hand.dip.box; gx = hand.pos.x + (b.x - pinchPt.x); gy = hand.pos.y + (CFG.boxY + 0.1 - pinchPt.y); gz = hand.pos.z + (b.z - pinchPt.z); } // 箱へ下りる
   if (hand.pinched) { gx = hand.pos.x + (dialPos.x - pinchPt.x); gy = hand.pos.y + (dialPos.y - pinchPt.y); gz = hand.pos.z + (dialPos.z - pinchPt.z); }
   const hK = hand.dip ? 170 : CFG.handK, hD = hand.dip ? 24 : CFG.handD; // 箱へは、すばやく下りる
   // 前後左右は慣性なし：スティックの通りに動いて、離すとすぐ止まる（箱・ダイヤルへ吸いつく時だけバネ）
@@ -764,11 +767,13 @@ const boxes = [];
   const wood = new THREE.MeshStandardMaterial({ color: '#8f6a43', roughness: 0.8 });
   const W = CFG.boxW, H = 0.75, T = 0.12;
   [[-1, 0], [-1, 1], [1, 0], [1, 1]].forEach(([sx, zi], i) => {
-    const g = new THREE.Group(); g.position.set(sx * CFG.boxX, 0, CFG.boxZ[zi]); scene.add(g);
+    const g = new THREE.Group(); g.position.set(sx * CFG.boxX, CFG.boxY - 0.25, CFG.boxZ[zi]); scene.add(g);
     const add = (w, h, d, x, y, z, m) => { const me = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m); me.position.set(x, y, z); me.castShadow = me.receiveShadow = true; g.add(me); };
     for (const q of [-1, 1]) { add(T, H, W, q * (W - T) / 2, 0.25 - H / 2, 0, wood); add(W - 2 * T, H, T, 0, 0.25 - H / 2, q * (W - T) / 2, wood); }
+    add(0.3, CFG.boxY + 2, 0.3, 0, -0.5 - (CFG.boxY + 2) / 2, 0, wood); // 箱を支える柱
+    add(W, 0.1, W, 0, -0.52, 0, wood);
     const pm = new THREE.MeshStandardMaterial({ color: SEASONS[i].color, roughness: 1, flatShading: true });
-    add(W - 2 * T, 0.5, W - 2 * T, 0, -0.3, 0, pm);
+    add(W - 2 * T, 0.4, W - 2 * T, 0, -0.25, 0, pm);
     // 粉の山
     const heap = new THREE.Mesh(new THREE.ConeGeometry(W * 0.45, 0.3, 14), pm); heap.position.y = 0.08; heap.receiveShadow = true; g.add(heap);
     boxes.push({ x: g.position.x, z: g.position.z, kind: i, group: g, heap, pop: 0 });
@@ -802,7 +807,8 @@ function updateSeason(dt, pinchNow) {
   if (hand.dip) {
     hand.dip.t -= dt;
     if (!pinchNow) hand.dip = null;
-    else if (hand.dip.t <= 0) { hand.carry = { kind: hand.dip.box.kind }; hand.dip.box.pop = 1; hand.dip = null; rumble(0.4, 0.4, 80); }
+    else if (hand.dip.t <= 0) { hand.carry = { kind: hand.dip.box.kind }; hand.dip.box.pop = 1; hand.dip = null; hand.h = Math.max(hand.h, Math.min(CFG.yHigh, hand.pos.y)); // つまんだ後は、箱のふちの高さにとどまる（生地へは、下げないと届かない）
+    rumble(0.4, 0.4, 80); }
   }
   if (hand.carry) {
     if (touchDough(pinchPt, CFG.touchR)) { addSeason(hand.carry.kind, pinchPt); hand.carry = null; }
@@ -843,9 +849,17 @@ function updateDial(dt) {
   const dialD = Math.hypot(pinchPt.x - dialPos.x, pinchPt.z - dialPos.z); // 高さは合わせなくてよい。上から見た距離で判定する
   if (hand.bend[0] < 0.2) hand.openD = dialD;
   // 調味料の箱が近ければ、そちらを先につまむ
-  if (pinchNow && !hand.wasPinch) {
-    let best = null, bd = CFG.boxReach;
-    for (const b of boxes) { const d = Math.min(Math.hypot(hand.pos.x - b.x, hand.pos.z - b.z), Math.hypot(pinchPt.x - b.x, pinchPt.z - b.z)); if (d < bd) { bd = d; best = b; } }
+  // 手のどこか（手のひら・指先・その間）が箱に重なっていれば、つまめる。つまむポーズのまま箱へ入ってもよい
+  if (pinchNow && !hand.carry && !hand.dip && !hand.pinched) {
+    let best = null, bd = hand.wasPinch ? 0.15 : CFG.boxReach; // つまむポーズのまま入る時は、箱に重なった時だけ
+    const bh = hand.pos.y - CFG.boxY, hw = CFG.boxW / 2;
+    if (bh > -CFG.boxBelow && bh < CFG.boxAbove) for (const b of boxes) {
+      for (let i = 0; i <= 4; i++) { // 手のひら → 開いた指先 の線と、箱（四角）との距離
+        const k = i / 4 * 1.9, x = hand.pos.x - Math.sin(CFG.handYaw) * k, z = hand.pos.z - Math.cos(CFG.handYaw) * k;
+        const d = Math.hypot(Math.max(0, Math.abs(x - b.x) - hw), Math.max(0, Math.abs(z - b.z) - hw)) + i * 1e-3 + Math.hypot(hand.pos.x - b.x, hand.pos.z - b.z) * 0.01;
+        if (d < bd) { bd = d; best = b; }
+      }
+    }
     if (best) hand.dip = { box: best, t: CFG.boxDip };
   }
   if (pinchNow && !hand.wasPinch && !hand.dip && Math.min(dialD, hand.openD ?? dialD) < CFG.dialReach) { hand.pinched = true; rumble(0.4, 0.3, 70); }
@@ -964,7 +978,7 @@ function hud() {
     'A：親指＋人差し指　B：中指　X：薬指　Y：小指\n' +
     'ABXY全部押しでつかむ → RTで持ち上げ、LTで叩きつける\n' +
     'オーブンのダイヤルは、近くでAだけ押してつまみ、スティック左右で回す\n' +
-    '左右の箱でAだけ押すと調味料をつまむ → 生地にふれさせる\n' +
+    '左右の高い箱（RTで手を上げる）でAだけ押すと調味料をつまむ → 生地にふれさせる\n' +
     'こね上がると扉が開く → 奥のオーブンへ投げ入れる';
 }
 
