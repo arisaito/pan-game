@@ -64,7 +64,7 @@ const CFG = {
   moveX: 7.6, moveZ: 4.3,       // 左スティックで動かせる範囲（左右の箱まで届く）
   homeZ: 0.2,                   // 手の基本の位置（手前寄り）
   yLow: 0.55, yRest: 1.6, yHigh: 6.0, // いちばん低い／始まりの高さ／いちばん高い
-  upSpeed: 8, downSpeed: 18,    // RT／LTを押しこんだ時に、高くなる／低くなる速さ（離すと、その高さで止まる）
+  upSpeed: 55, downSpeed: 55,   // RT／LTを押しこんだ時に、高くなる／低くなる速さ（叩きつけもこの速さ。離すと、その高さで止まる）
   slamOn: true,                 // 叩きつけ（持ち上げて、勢いよく下ろす）でも、こねが進む
   handK: 55, handD: 11,         // 手が狙った位置へ向かうバネ（重さ・遅れ）
   bendSpeed: 7,                 // 指が曲がる・のびる速さ
@@ -90,7 +90,6 @@ const CFG = {
   touchR: 0.6,                  // つまんだ調味料が、生地にこの近さまで来たら加わる
   popK: 260, popD: 9, popV: 4.2, // 加わった時のポヨン（バネの強さ・おさまりやすさ・はじめの勢い）
   // 叩きつけ
-  slamDown: 55,                 // 生地をつかんでいる時に、LTを押しこんで下がる速さ（バシーンと叩きつける）
   slamSpeed: 7,                 // これより速く下ろして生地がまな板に当たると「叩きつけ」
   slamGain: 7.5,                  // 1回の叩きつけで進むこね具合（強いほど少し多い）
   handRecoil: 9,                // 叩きつけた時、手が反動で跳ね上がる速さ
@@ -110,7 +109,7 @@ const CFG = {
   dialX: 2.4,                   // オーブンの口の上の、右寄りの位置
   dialReach: 3.0,               // 親指と人差し指の先がこの距離にあれば、つまめる（離れていても、手がダイヤルへ吸いつく）
   pinchAt: 0.6,                 // 親指と人差し指がこれ以上曲がると「つまむ」
-  dialSpeed: 2.5,               // 回す速さ
+  dialSpeed: 10,                // 回す速さ
   darkLevel: 0.3,               // ダイヤルを回した時の部屋の明るさ
   // ガタつくまな板：生地のいる側へ傾く（18と同じ）
   tiltMax: 0.2,                 // 傾ける限界（ラジアン）
@@ -475,9 +474,9 @@ function updateHand(dt) {
   }
   const tx = hand.tx, tz = hand.tz;
   // 高さ：RTを押している間だけ高く、LTを押している間だけ低くなる。離すと、その高さで止まる
-  const up = THREE.MathUtils.clamp(inp.up, -1, 1), upA = Math.sign(up) * Math.pow(Math.abs(up), 1.5); // 浅く押すとゆっくり
+  const up = THREE.MathUtils.clamp(inp.up, -1, 1), upA = Math.sign(up) * Math.pow(Math.abs(up), 2); // 浅く押すとゆっくり
   if (hand.lockDown && up > -0.15) hand.lockDown = false; // 叩きつけた後は、LTを一度離すまで下がらない
-  if (!hand.pinched && !(hand.lockDown && up < 0)) hand.h = THREE.MathUtils.clamp(hand.h + upA * (up > 0 ? CFG.upSpeed : hand.grabbed ? CFG.slamDown : CFG.downSpeed) * dt, CFG.yLow, CFG.yHigh);
+  if (!hand.pinched && !(hand.lockDown && up < 0)) hand.h = THREE.MathUtils.clamp(hand.h + upA * (up > 0 ? CFG.upSpeed : CFG.downSpeed) * dt, CFG.yLow, CFG.yHigh);
   const ty = hand.h;
   // 高さは、手の真下のまな板の面からはかる（まな板が傾いて低くなった所にも手が届く）
   const baseY = Math.abs(tx) < CFG.BW && Math.abs(tz) < CFG.BD ? boardY(hand.pos.x, hand.pos.z) : 0;
@@ -533,7 +532,8 @@ function updateHand(dt) {
   }
   // 指を開いたら離す（勢いを引き継ぐ）
   if (!grip && hand.grabbed) {
-    for (const pt of hand.grabbed) { pt.held = false; pt.q.copy(pt.p).addScaledVector(hand.vel, -1 / 60); }
+    tmpV.copy(hand.vel); tmpV.y = Math.min(tmpV.y, 14); // 持ち上げながら離しても、飛んでいきすぎない
+    for (const pt of hand.grabbed) { pt.held = false; pt.q.copy(pt.p).addScaledVector(tmpV, -1 / 60); }
     thrownT = CFG.throwWindow; // 離した（投げた）生地がまな板に落ちたら、叩きつけとして数える
     hand.grabbed = null;
   }
@@ -860,7 +860,7 @@ function updateDial(dt) {
   }
   dial.rotation.z = dialAngle;
   // モード：ダイヤルを回すと部屋が暗くなって、オーブンの中がほのかに光る
-  dialLight += ((dialMode ? CFG.darkLevel : 1) - dialLight) * Math.min(1, dt * 3);
+  dialLight += ((dialMode ? CFG.darkLevel : 1) - dialLight) * Math.min(1, dt * 14); // すぐ切り替わる
   hemi.intensity = 1.0 * dialLight; sun.intensity = 1.6 * dialLight;
   if (!baking) oven.userData.inner.emissive.set('#ff7a2a').multiplyScalar((1 - dialLight) / (1 - CFG.darkLevel) * 0.35);
 }
