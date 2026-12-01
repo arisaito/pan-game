@@ -99,7 +99,7 @@ const CFG = {
   ovenW: 3.6, ovenGap: 0.3, ovenGhost: 1,
   // ダイヤル（22）
   dialX: 2.4,                   // オーブンの口の上の、右寄りの位置
-  dialReach: 1.0,               // 親指と人差し指の先がこの距離にあれば、つまめる
+  dialReach: 2.6,               // 親指と人差し指の先がこの距離にあれば、つまめる（離れていても、手がダイヤルへ吸いつく）
   pinchAt: 0.6,                 // 親指と人差し指がこれ以上曲がると「つまむ」
   dialSpeed: 2.5,               // 回す速さ
   darkLevel: 0.3,               // ダイヤルを回した時の部屋の明るさ
@@ -412,7 +412,7 @@ addEventListener('keyup', e => { keys[e.code] = false; });
 const stickRead = (x, y) => { const m = Math.hypot(x, y); if (m < CFG.deadzone) return [0, 0]; const k = Math.min(1, (m - CFG.deadzone) / (1 - CFG.deadzone)) / m; return [x * k, y * k]; };
 let curPad = null, padName = '', startPrev = false;
 function readInput() {
-  const inp = { lx: 0, lz: 0, ry: 0, lt: 0, lb: 0, rb: 0, rt: 0 };
+  const inp = { lx: 0, lz: 0, rx: 0, ry: 0, lt: 0, lb: 0, rb: 0, rt: 0 };
   const pads = navigator.getGamepads ? navigator.getGamepads() : [];
   let pad = null; for (const p of pads) if (p && p.connected) { pad = p; break; }
   curPad = pad; padName = pad ? pad.id : '';
@@ -420,6 +420,7 @@ function readInput() {
     const b = i => pad.buttons[i] ? pad.buttons[i].value : 0;
     [inp.lx, inp.lz] = stickRead(pad.axes[0] || 0, pad.axes[1] || 0);
     inp.ry = stickRead(0, pad.axes[3] || 0)[1];
+    inp.rx = stickRead(pad.axes[2] || 0, 0)[0]; // ダイヤルを回す時だけ使う
     // 22：LT＝親指と人差し指（深さだけ曲がる）、LB＝中指、RB＝薬指、RT＝小指（深さだけ曲がる）
     inp.lt = b(6); inp.lb = b(4); inp.rb = b(5); inp.rt = b(7);
     const st = b(9) > 0.5; if (st && !startPrev) resetGame(); startPrev = st;
@@ -427,6 +428,7 @@ function readInput() {
   const k = c => keys[c] ? 1 : 0;
   inp.lx += k('KeyD') - k('KeyA'); inp.lz += k('KeyS') - k('KeyW');
   inp.ry += k('ArrowDown') - k('ArrowUp');
+  inp.rx += k('ArrowRight') - k('ArrowLeft');
   if (keys.KeyQ) inp.lt = 1; if (keys.KeyE) inp.lb = 1; if (keys.KeyF) inp.rb = 1; if (keys.KeyG) inp.rt = 1;
   return inp;
 }
@@ -461,8 +463,8 @@ function updateHand(dt) {
   // 高さは、手の真下のまな板の面からはかる（まな板が傾いて低くなった所にも手が届く）
   const baseY = Math.abs(tx) < CFG.BW && Math.abs(tz) < CFG.BD ? boardY(hand.pos.x, hand.pos.z) : 0;
   // 手はバネで追いかける（重さがある：急に動かすと勢いがつく）
-  // つまんでいる間は、手はダイヤルの所にとどまり、左スティック左右で回す
-  hand.twist = hand.pinched ? THREE.MathUtils.clamp(inp.lx + (hand.twistDbg || 0), -1, 1) : 0;
+  // つまんでいる間は、手はダイヤルの所にとどまり、左右どちらのスティックでも、左右に倒すと回る
+  hand.twist = hand.pinched ? THREE.MathUtils.clamp(inp.lx + inp.rx + (hand.twistDbg || 0), -1, 1) : 0;
   let gx = tx, gy = ty + baseY, gz = tz;
   if (window.__tgt) [gx, gy, gz] = window.__tgt; // （確認用）
   if (hand.pinched) { gx = hand.pos.x + (dialPos.x - pinchPt.x); gy = hand.pos.y + (dialPos.y - pinchPt.y); gz = hand.pos.z + (dialPos.z - pinchPt.z); }
@@ -717,11 +719,14 @@ function updateDial(dt) {
   dial.getWorldPosition(dialPos); dialPos.z += 0.3;
   pinchPoint(pinchPt);
   const pinchNow = hand.bend[0] > CFG.pinchAt && hand.bend[1] > CFG.pinchAt && hand.bend[2] < 0.5 && !hand.grabbed;
-  if (pinchNow && !hand.wasPinch && pinchPt.distanceTo(dialPos) < CFG.dialReach) { hand.pinched = true; rumble(0.4, 0.3, 70); }
+  // 指を曲げるうちに指先の位置が変わるので、押し始めた時の距離でも判定する
+  const dialD = pinchPt.distanceTo(dialPos);
+  if (hand.bend[0] < 0.2) hand.openD = dialD;
+  if (pinchNow && !hand.wasPinch && Math.min(dialD, hand.openD ?? dialD) < CFG.dialReach) { hand.pinched = true; rumble(0.4, 0.3, 70); }
   if (!pinchNow) hand.pinched = false;
   hand.wasPinch = pinchNow;
   if (hand.pinched) {
-    // 回す：左スティック左右（つまんでいる間、手はダイヤルの所にとどまる）
+    // 回す：左右どちらかのスティックを左右へ（つまんでいる間、手はダイヤルの所にとどまる）
     dialAngle = THREE.MathUtils.clamp(dialAngle - hand.twist * CFG.dialSpeed * dt, -Math.PI * 0.75, 0);
     const m = dialAngle < -Math.PI * 0.4 ? 1 : 0;
     if (m !== dialMode) { dialMode = m; rumble(0.7, 0.5, 120); } // カチッ
@@ -826,7 +831,7 @@ function hud() {
     '左スティック：手を前後左右へ　右スティック：手の高さ\n' +
     'LT：親指＋人差し指　LB：中指　RB：薬指　RT：小指\n' +
     '5本全部曲げるとつかむ → 持ち上げて叩きつける\n' +
-    'オーブンのダイヤルは親指と人差し指でつまんで、左スティック左右で回す\n' +
+    'オーブンのダイヤルは親指と人差し指でつまんで、スティック左右で回す（左右どちらでも）\n' +
     'こね上がると扉が開く → 奥のオーブンへ投げ入れる';
 }
 
