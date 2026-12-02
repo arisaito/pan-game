@@ -3,12 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>23 こねる1回を4つに分ける 両手 3D</title>
+<title>23 両手の指を3つに分けて動かす 3D</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
   canvas { display: block; }
   body { font-family: "Hiragino Maru Gothic ProN", "Hiragino Sans", system-ui, sans-serif; color: #fff3e0; }
   #help { position: fixed; left: 12px; bottom: 10px; font-size: 12px; line-height: 1.6; background: rgba(0,0,0,.45); padding: 6px 10px; border-radius: 8px; pointer-events: none; white-space: pre; }
+  #dbg { position: fixed; left: 10px; top: 10px; font: 12px system-ui, sans-serif; color: #ddd; background: rgba(0,0,0,.55); padding: 5px 9px; border-radius: 6px; user-select: none; z-index: 10; }
+  #dbg input { vertical-align: middle; margin: 0 4px 0 0; }
   #dbar { position: fixed; width: 120px; padding: 4px; border-radius: 8px; background: rgba(20,12,6,.55); transform: translate(-50%, -100%); pointer-events: none; transition: opacity .2s; }
   #bar { height: 10px; border-radius: 5px; background: rgba(0,0,0,.45); overflow: hidden; }
   #barFill { height: 100%; width: 0; background: linear-gradient(90deg,#d8c39a,#f4d28a,#ffb347); }
@@ -23,11 +25,11 @@
 </head>
 <body>
 <div id="dbar"><div id="bar"><div id="barFill"></div></div></div>
-<div id="help">左スティック：左手を動かす　　右スティック：右手を動かす
-LT／RT：左手／右手で押さえる（深さで強さ）
-LB／RB：左手／右手でつまむ（持ち上がる。離すと落とす）
-押さえる → 押し出す → つまんで折り返す → 回す
-まとまったら、扉が開いたオーブンへ押し出す</div>
+<div id="help">左手：左スティック＋十字キー　　右手：右スティック＋ABXY
+親指：→／X　人差し指：↑／Y　その他の指：←／B　全部：↓／A
+開いた手：押さえる　　親指＋人差し指：つまむ　　全部：つかむ
+その他の指だけ：手を浮かせる
+ボタンを押している手は、反対のスティックで動かせる</div>
 <div id="note"></div>
 <script type="module">
 import * as THREE from 'three';
@@ -36,12 +38,14 @@ import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
 const $ = id => document.getElementById(id);
 
 // =====================================================================
-// 23：こねる1回を4つに分ける（本人視点の両手）
-//   1 押さえる　片手のトリガー。押さえていないと、生地は丸ごと滑っていく
-//   2 押し出す　もう片方の手をトリガーで押しつけたまま、奥へ動かす → 生地が伸びる
-//   3 折り返す　奥の端をバンパーでつまみ、手前へ引いて離す → 重なる
-//   4 回す　　　両手で押さえて逆向きに動かす（または端をつまんで横へ引く）
-//   離さないと次に進めない。伸ばした方向・折った方向を変えるほど、よくこねられる
+// 23：両手。それぞれの手の指を3つに分けて動かす（左手＝左側のボタン、右手＝右側のボタン）
+//   スティック ＝ 手を動かす（離すと、その場で止まる）
+//   親指 ＝ 十字キー→／X　人差し指 ＝ 十字キー↑／Y　その他の指 ＝ 十字キー←／B
+//   十字キー↓／A ＝ 全部の指（十字キーは3つ同時に押せないので）
+//   指は、押している間だけ曲がる。ボタンを押している手は、空いている反対のスティックで動かせる
+//   親指＋人差し指 ＝ つまむ（端を少しだけ）　全部 ＝ つかむ（大きく）。どちらも持ち上がり、開くと落とす
+//   開いた手 ＝ 手のひらで押さえる　その他の指だけ曲げる ＝ 手を浮かせる（生地を引きずらずに動ける）
+//   こね：押さえる → 押し出す → つまんで折り返す → 回す
 // =====================================================================
 const CFG = {
   // 手
@@ -49,12 +53,16 @@ const CFG = {
   homeX: 1.15, homeZ: 0.9,      // スティックを離した時の手の位置（左手は -homeX）
   moveX: 2.6, moveFwd: 5.0, moveBack: 1.7, // スティックで動かせる範囲（横／奥／手前）
   yHover: 2.05, yPress: 0.62, yGrab: 0.62, yLift: 2.2, // 浮いている／押さえる／つまみに行く／持ち上げる 高さ
-  handK: 70, handD: 13,         // 手が狙った位置へ向かうバネ
+  moveSpeed: 8,                 // スティックをいっぱいに倒した時の、手の速さ（慣性なし）
+  handK: 70, handD: 13,         // 手の高さが変わる時のバネ
+  showArms: false,              // 腕を出すか
+  bendSpeed: 16,                // 指が曲がる・のびる速さ
+  waitAll: 0.1,                 // つまむ形になってから、つかむ（全部）になるのを待つ時間
   minGap: 1.15,                 // 左右の手の間隔
   palmRX: 0.62, palmRZ: 0.95, palmFwd: 0.2,     // 手のひらの大きさ（横・縦）
   pressAt: 0.35,                // トリガーがこれ以上で、生地を押さえる
   pressMass: 0.0,               // 押さえた生地の動きにくさ（小さいほどしっかり押さえる）
-  grabFwd: 0.75, grabR: 0.95, grabMin: 4, // つまむ位置（手の前）・範囲・必要な粒
+  grabFwd: 0.75, pinchR: 0.65, grabR: 1.05, grabMin: 3, pinchMax: 12, // つまむ位置（手の前）・範囲・必要な粒
   dipTime: 0.45,                // つまみに行く時間（この間に生地がなければ空振り）
   // 生地
   spacing: 0.36, doughR: 1.4, doughRY: 0.75,
@@ -128,7 +136,7 @@ const cuffMat = new THREE.MeshStandardMaterial({ color: '#4b6074', roughness: 0.
 function makeHand(side) { // side：-1＝左手、1＝右手
   const h = {
     side, pos: new THREE.Vector3(side * CFG.homeX, CFG.yHover, CFG.homeZ), vel: new THREE.Vector3(), yaw: 0, tilt: 0, roll: 0,
-    trig: 0, bump: false, bend: 0, press: 0, dip: 0, held: null, start: null, missed: false, rig: null,
+    tx: side * CFG.homeX, tz: CFG.homeZ, thumb: 0, index: 0, other: 0, on: [false, false, false], waitT: 0, big: false, trig: 0, bump: false, press: 0, dip: 0, held: null, start: null, missed: false, rig: null,
     root: new THREE.Group(), wristL: new THREE.Vector3(0, 0, 0.75),
     shoulder: new THREE.Vector3(side * 2.8, 2.6, 9.0),
   };
@@ -185,10 +193,12 @@ function span(m, a, b) { m.position.copy(a).add(b).multiplyScalar(0.5); m.scale.
 function poseHand(h) {
   h.root.position.copy(h.pos); h.root.rotation.set(h.tilt, h.yaw, h.roll); h.root.updateMatrixWorld();
   if (h.rig) for (const n in h.rig) {
-    const r = h.rig[n], f = h.bend, isT = n[0] === '1';
+    const r = h.rig[n], isT = n[0] === '1', f = isT ? h.thumb : n[0] === '2' ? h.index : h.other;
     const a = isT ? f * 0.7 - (1 - f) * 0.09 : f * (n.endsWith('-1') ? 1.2 : 1.1) - (1 - f) * 0.18 * (n.endsWith('-1') ? 1 : 0.3);
     r.b.quaternion.copy(r.rest).multiply(qT.setFromAxisAngle(r.axisL, a));
   }
+  for (const m of [h.skin, h.sleeve, h.upper, h.cuff, h.elbow]) m.visible = CFG.showArms;
+  if (!CFG.showArms) return;
   const w = h.root.localToWorld(h.wristL.clone().setZ(0.55)), S = h.shoulder;
   const e = w.clone().lerp(S, 0.5); e.x += h.side * 0.9; e.y -= 0.5;
   const c = w.clone().lerp(e, 0.3);
@@ -205,19 +215,21 @@ let curPad = null, startPrev = false;
 function readInput() {
   let pad = null; for (const p of (navigator.getGamepads ? navigator.getGamepads() : [])) if (p && p.connected) { pad = p; break; }
   curPad = pad;
-  const inp = { lx: 0, lz: 0, rx: 0, rz: 0, lt: 0, rt: 0, lb: 0, rb: 0 };
+  const inp = { lx: 0, lz: 0, rx: 0, rz: 0, lT: 0, lI: 0, lO: 0, rT: 0, rI: 0, rO: 0, lA: 0, rA: 0 };
   if (pad) {
     const b = i => pad.buttons[i] ? pad.buttons[i].value : 0;
     [inp.lx, inp.lz] = stickRead(pad.axes[0] || 0, pad.axes[1] || 0);
     [inp.rx, inp.rz] = stickRead(pad.axes[2] || 0, pad.axes[3] || 0);
-    inp.lt = b(6); inp.rt = b(7); inp.lb = b(4); inp.rb = b(5);
+    inp.lT = b(15); inp.lI = b(12); inp.lO = b(14); inp.lA = b(13); // 左手：十字キー →・↑・←・↓（全部）
+    inp.rT = b(2); inp.rI = b(3); inp.rO = b(1); inp.rA = b(0);   // 右手：X・Y・B・A（全部）
     const st = b(9) > 0.5; if (st && !startPrev) resetGame(); startPrev = st;
   }
-  // キーボード：WASD＝左手、矢印＝右手、Q／E＝左手 押さえる／つまむ、P／O＝右手 押さえる／つまむ
+  // キーボード：左手 WASD・左Shift（親指）・Q（人差し指）・E（その他）／右手 矢印・右Shift（親指）・O（人差し指）・P（その他）
   const k = c => keys[c] ? 1 : 0;
   inp.lx += k('KeyD') - k('KeyA'); inp.lz += k('KeyS') - k('KeyW');
   inp.rx += k('ArrowRight') - k('ArrowLeft'); inp.rz += k('ArrowDown') - k('ArrowUp');
-  if (keys.KeyQ) inp.lt = 1; if (keys.KeyE) inp.lb = 1; if (keys.KeyP) inp.rt = 1; if (keys.KeyO) inp.rb = 1;
+  if (keys.ShiftLeft) inp.lT = 1; if (keys.KeyQ) inp.lI = 1; if (keys.KeyE) inp.lO = 1;
+  if (keys.ShiftRight) inp.rT = 1; if (keys.KeyO) inp.rI = 1; if (keys.KeyP) inp.rO = 1;
   if (window.__inp) Object.assign(inp, window.__inp); // （確認用）
   return inp;
 }
@@ -262,10 +274,13 @@ const floorAt = p => onBoard(p) && p.y > -0.6 || inOven(p) ? CFG.spacing * 0.5 :
 const grabPoint = (h, out) => out.set(h.pos.x - Math.sin(h.yaw) * CFG.grabFwd, h.pos.y - 0.3, h.pos.z - Math.cos(h.yaw) * CFG.grabFwd);
 function extentAlong(dx, dz) { let a = Infinity, b = -Infinity; for (const p of parts) { const t = p.p.x * dx + p.p.z * dz; if (t < a) a = t; if (t > b) b = t; } return b - a; }
 function heldCenter(h) { const c = new THREE.Vector3(); for (const p of h.held) c.add(p.p); return c.divideScalar(h.held.length); }
-function tryGrab(h) {
-  grabPoint(h, V1); const got = [];
-  for (const p of parts) if (!p.by && p.p.distanceTo(V1) < CFG.grabR) got.push(p);
+function tryGrab(h, big) {
+  grabPoint(h, V1); if (big) V1.lerp(V2.copy(h.pos).setY(h.pos.y - 0.4), 0.5); // つかむ＝手のひらも使って大きく
+  const got = [], rr = big ? CFG.grabR : CFG.pinchR;
+  for (const p of parts) if (!p.by && p.p.distanceTo(V1) < rr) got.push(p);
+  if (h.held) { for (const p of got) { p.by = h; p.w = 0; p.o.copy(p.p).sub(h.pos); h.held.push(p); } return true; } // つまんだ所から、つかみに広げる
   if (got.length < CFG.grabMin) return false;
+  if (!big) { got.sort((a, b) => a.p.distanceToSquared(V1) - b.p.distanceToSquared(V1)); got.length = Math.min(got.length, CFG.pinchMax); } // つまむ＝端を少しだけ
   for (const p of got) { p.by = h; p.w = 0; p.o.copy(p.p).sub(h.pos); }
   h.held = got;
   const c = centroid().clone(), g = heldCenter(h), dx = g.x - c.x, dz = g.z - c.z, d = Math.hypot(dx, dz);
@@ -297,35 +312,50 @@ function release(h) {
 }
 function updateHands(dt) {
   const inp = readInput();
-  const set = [[L, inp.lx, inp.lz, inp.lt, inp.lb], [R, inp.rx, inp.rz, inp.rt, inp.rb]];
-  for (const [h, sx, sz, trig, bump] of set) {
-    const x = THREE.MathUtils.clamp(sx, -1, 1), z = THREE.MathUtils.clamp(sz, -1, 1);
-    h.trig += (trig - h.trig) * Math.min(1, dt * 18);
-    const b = bump > 0.5;
-    if (b && !h.bump) { h.dip = CFG.dipTime; h.missed = false; }
-    if (!b) { if (h.held) release(h); h.dip = 0; h.missed = false; }
-    h.bump = b;
+  if (inp.lA > 0.5) inp.lT = inp.lI = inp.lO = 1;
+  if (inp.rA > 0.5) inp.rT = inp.rI = inp.rO = 1;
+  // ボタンを押している手は、空いている反対のスティックで動かせる（その間、反対の手は止まっている）
+  const busyL = Math.max(inp.lT, inp.lI, inp.lO) > 0.5, busyR = Math.max(inp.rT, inp.rI, inp.rO) > 0.5;
+  if (busyL && !busyR) { inp.lx += inp.rx; inp.lz += inp.rz; inp.rx = inp.rz = 0; }
+  else if (busyR && !busyL) { inp.rx += inp.lx; inp.rz += inp.lz; inp.lx = inp.lz = 0; }
+  const set = [[L, inp.lx, inp.lz, inp.lT, inp.lI, inp.lO], [R, inp.rx, inp.rz, inp.rT, inp.rI, inp.rO]];
+  for (const [h, sx, sz, bT, bI, bO] of set) {
+    // 指：親指・人差し指・その他
+    h.on[0] = bT > 0.5; h.on[1] = bI > 0.5; h.on[2] = bO > 0.5; // 押している間だけ曲げる
+    const bs = Math.min(1, dt * CFG.bendSpeed);
+    h.thumb += ((h.on[0] ? 1 : 0) - h.thumb) * bs; h.index += ((h.on[1] ? 1 : 0) - h.index) * bs; h.other += ((h.on[2] ? 1 : 0) - h.other) * bs;
+    // つまむ・つかむ：親指と人差し指が閉じている間
+    const pinch = h.thumb > 0.6 && h.index > 0.6, all = pinch && h.other > 0.6;
+    h.trig = 1 - Math.max(h.thumb, h.index, h.other); // 開いた手 ＝ 手のひらで押さえる。どれかの指を曲げると浮く
+    h.waitT = pinch ? h.waitT + dt : 0;
+    const ready = all || pinch && (h.waitT > CFG.waitAll && h.other < 0.3);
+    if (pinch && !h.bump && ready) { h.bump = true; h.big = all; h.dip = CFG.dipTime; h.missed = false; }
+    if (!pinch) { if (h.held) release(h); h.bump = false; h.big = false; h.dip = 0; h.missed = false; }
+    if (h.held && all && !h.big) { h.big = true; tryGrab(h, true); rumble(0.5, 0.4, 80); }
     let ty = CFG.yHover + (CFG.yPress - CFG.yHover) * h.trig;
     if (h.held) ty = CFG.yLift;
-    else if (b && !h.missed) {
+    else if (h.bump && !h.missed) {
       ty = CFG.yGrab; h.dip -= dt;
-      if (!failing && (h.pos.y < 1.35 && tryGrab(h))) ty = CFG.yLift;
+      if (all) h.big = true;
+      if (!failing && (h.pos.y < 1.0 && tryGrab(h, h.big))) ty = CFG.yLift;
       else if (h.dip <= 0) h.missed = true;
     }
-    const tx = h.side * CFG.homeX + x * CFG.moveX, tz = CFG.homeZ + z * (z < 0 ? CFG.moveFwd : CFG.moveBack);
-    h.vel.x += (CFG.handK * (tx - h.pos.x) - CFG.handD * h.vel.x) * dt;
+    // 倒している間だけ動き、離すとその場で止まる
+    const mx = THREE.MathUtils.clamp(sx, -1, 1), mz = THREE.MathUtils.clamp(sz, -1, 1), m = Math.hypot(mx, mz);
+    const sp = m > 1e-4 ? CFG.moveSpeed * Math.pow(Math.min(1, m), 1.4) / m : 0;
+    h.px = h.pos.x; h.pz = h.pos.z;
+    h.tx = THREE.MathUtils.clamp(h.tx + mx * sp * dt, h.side * CFG.homeX - CFG.moveX, h.side * CFG.homeX + CFG.moveX);
+    h.tz = THREE.MathUtils.clamp(h.tz + mz * sp * dt, CFG.homeZ - CFG.moveFwd, CFG.homeZ + CFG.moveBack);
     h.vel.y += (CFG.handK * 1.6 * (ty - h.pos.y) - CFG.handD * 1.4 * h.vel.y) * dt;
-    h.vel.z += (CFG.handK * (tz - h.pos.z) - CFG.handD * h.vel.z) * dt;
   }
   // 左右の手はすり抜けない
-  const dx = R.pos.x - L.pos.x, dz = R.pos.z - L.pos.z;
-  if (Math.abs(dz) < 1.2 && dx < CFG.minGap) { const f = (CFG.minGap - dx) * 30; R.vel.x += f * dt * 8; L.vel.x -= f * dt * 8; }
+  const gap = R.tx - L.tx, gz = R.tz - L.tz;
+  if (Math.abs(gz) < 1.0 && gap < CFG.minGap) { const f = (CFG.minGap - gap) / 2; R.tx += f; L.tx -= f; }
   for (const h of hands) {
+    h.vel.x = (h.tx - h.pos.x) / dt; h.vel.z = (h.tz - h.pos.z) / dt; // 横は慣性なし
     h.pos.addScaledVector(h.vel, dt);
     if (h.pos.y < 0.45) { h.pos.y = 0.45; if (h.vel.y < 0) h.vel.y = 0; }
     h.press = h.held || h.bump && !h.missed ? 0 : THREE.MathUtils.clamp((h.trig - CFG.pressAt) / (1 - CFG.pressAt), 0, 1);
-    const want = h.bump ? (h.missed ? 0.35 : h.held ? 0.8 : 0.45) : 0.08;
-    h.bend += (want - h.bend) * Math.min(1, dt * 12);
     // 手の向き：腕の向き＋少し内向き。押さえると手のつけ根が下がる。動きで傾く
     const yaw = Math.atan2(-(h.pos.x - h.shoulder.x), -(h.pos.z - h.shoulder.z)) * 0.7 + h.side * 0.22;
     h.yaw += (yaw - h.yaw) * Math.min(1, dt * 10);
@@ -351,7 +381,7 @@ function step(dt) {
   for (const h of hands) if (h.press > 0) {
     const cy = Math.cos(h.yaw), sy = Math.sin(h.yaw);
     for (const pt of parts) {
-      if (pt.by) continue;
+      if (pt.by || !onBoard(pt.p)) continue; // 押さえられるのは、まな板の上だけ（扉の上ではオーブンへ滑りこむ）
       const dx = pt.p.x - h.pos.x, dz = pt.p.z - h.pos.z, lx = dx * cy - dz * sy, lz = dx * sy + dz * cy + CFG.palmFwd;
       if ((lx * lx) / (CFG.palmRX ** 2) + (lz * lz) / (CFG.palmRZ ** 2) > 1) continue;
       if (pt.p.y < h.pos.y - 0.6 || pt.p.y > h.pos.y + 0.8) continue;
