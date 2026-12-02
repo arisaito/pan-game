@@ -16,6 +16,7 @@
   #need { display: flex; justify-content: center; gap: 6px; margin-top: 4px; }
   #need i { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid rgba(255,240,220,.55); box-sizing: border-box; transition: background .2s, transform .2s; }
   #barFill { height: 100%; width: 0; background: linear-gradient(90deg,#d8c39a,#f4d28a,#ffb347); }
+  #flash { position: fixed; inset: 0; background: #fff3d6; opacity: 0; pointer-events: none; z-index: 30; }
   #note { position: fixed; left: 50%; top: 40%; transform: translate(-50%, -50%); font-size: 14px; color: #ffb38a; display: none; text-align: center; line-height: 1.7; white-space: pre-line; }
 </style>
 <script type="importmap">
@@ -31,9 +32,10 @@
 右半分（右スティック・ABXY・RB・RT…）＝右手
 たくさん入力するほど、その手が強くこねる。左右そろえないと、多く押した側へ生地が流れる
 まな板の四隅に出る調味料（4つ）に、生地を流してふれさせて取る
-こね上がって4つそろうと扉が開く → 入力し続けて奥のオーブンへ押しこむ
+こね上がって4つそろうと扉が開く → どれかボタンを押すと、オーブンへドン！
 （キーボード：左半分のキー＝左手、右半分のキー＝右手。Escでやり直し）</div>
 <div id="note"></div>
+<div id="flash"></div>
 <script type="module">
 import * as THREE from 'three';
 import { MarchingCubes } from 'three/addons/objects/MarchingCubes.js';
@@ -100,6 +102,9 @@ const CFG = {
   sameDir: 0.3,                 // 前と同じ向きに折った時の効き（1＝減らない）
   // 必須の調味料（まな板の四隅に1つずつ出る。生地がふれると取れる）
   needIn: 1.0, needR: 0.7, needNext: 0.7, // 角からどれだけ内側に出すか／取れる近さ／次が出るまで
+  // 仕上げ（こね上がった後、どれかボタンでオーブンへ）
+  finWind: 0.32,                // 振りかぶる時間
+  finTime: 0.65,                // オーブンに届くまでの時間（長いほど高く飛ぶ）
   // まな板・オーブン
   BW: 4.2, BD: 2.8, ovenGap: 2.2, ovenW: 2.8, chute: 9, FALL_FRAC: 0.5,
   deadzone: 0.12,
@@ -269,6 +274,7 @@ let parts = [], links = new Map(), prog = 0, failing = 0, shake = 0, done = fals
 const keyOf = (i, j) => i * 1000 + j;
 function link(i, j, d) { links.set(keyOf(i, j), { i, j, rest: d, rest0: d, near: d < CFG.spacing * 1.5 }); }
 function spawnDough(drop) {
+  finale = null; arcT = 0;
   if (typeof resetNeed === 'function') resetNeed();
   Object.assign(tilt, { x: 0, z: 0, ux: 0, uz: 0 });
   releaseAll(); parts = []; links = new Map(); orient = 0; lastFold = null; failing = 0;
@@ -360,6 +366,7 @@ function keyImpulse(code) {
 const fatigue = {};
 // 1回の入力：勢いを足して、その向きへこねる
 function input(h, dx, dz, amt, id) {
+  if (done && ovenOpen) { finPress = true; return; } // こね上がった後は、どのボタンでもオーブンへドン
   const f = fatigue[id] || 0, eff = 1 - f;             // 疲れている指ほど、効かない
   fatigue[id] = Math.min(1, f + CFG.tireUp);
   h.tired = Math.max(h.tired, f);
@@ -389,6 +396,44 @@ function readPadImpulse() {
   prevPad = now;
 }
 const drift = new THREE.Vector3(), V4 = new THREE.Vector3();
+// ---- 仕上げ：こね上がって扉が開いたら、どのボタンでも押す → 両手で振りかぶって、オーブンへドンと押し出す ----
+let finale = null, arcT = 0, finReady = false, finPress = false;
+function heldCount() {
+  let n = 0;
+  if (curPad) for (let i = 0; i < 16; i++) if (curPad.buttons[i] && curPad.buttons[i].value > 0.5) n++;
+  for (const c in keys) if (keys[c] && KEYPOS[c]) n++;
+  if (window.__held) n = Math.max(n, window.__held); // （確認用）
+  return n;
+}
+function updateFinale(dt) {
+  const finHit = finPress; finPress = false; // こね上がった後に、何かボタンを押した
+  finReady = done && ovenOpen && parts.length && !finale && !failing && !baking;
+  if (finReady && finHit) { finale = { t: 0, launched: false }; rumble(0.5, 0.8, 200); shake = Math.max(shake, 0.15); }
+  if (!finale) return;
+  const t = finale.t += dt, c = centroid(), W = CFG.finWind;
+  for (const h of hands) {
+    let tz, ty, roll, tilt;
+    if (t < W) { const k = t / W, e = k * k * (3 - 2 * k); tz = c.z + 1.0 + 1.6 * e; ty = CFG.yHover + 1.8 * e; roll = h.side * 0.9 * e; tilt = -0.7 * e; } // 大きく振りかぶる
+    else { const k = Math.min(1, (t - W) / 0.1); tz = c.z + 2.6 - 4.6 * k; ty = CFG.yHover + 1.8 - 2.4 * k; roll = -h.side * 0.3 * k; tilt = 0.6; } // ドンと前へ
+    h.tx = c.x + h.side * 1.25; h.tz = tz; h.ty = ty; h.rollT = roll; h.tiltT = tilt; h.yawT = h.side * 0.12;
+    h.st = null; h.pend = null; h.pushing = false; h.thumb = h.index = h.other = 0;
+  }
+  // 両手で生地を叩いて、オーブンの中へ飛ばす
+  if (!finale.launched && t >= W + 0.07) {
+    finale.launched = true;
+    const T = CFG.finTime, g = CFG.gravity, tgt = new THREE.Vector3(THREE.MathUtils.clamp(c.x, -CFG.ovenW + 1.2, CFG.ovenW - 1.2), 0.6, -CFG.BD - CFG.ovenGap - 1.5);
+    const vx = (tgt.x - c.x) / T, vz = (tgt.z - c.z) / T, vy = (tgt.y - c.y) / T + 0.5 * g * T;
+    for (const pt of parts) pt.q.set(pt.p.x - vx / 60, pt.p.y - vy / 60, pt.p.z - vz / 60);
+    arcT = T + 0.3;
+    // 派手に：画面が白く光る・大きく揺れる・粉が爆発する・ポヨン・最大の振動
+    const fl = $('flash'); fl.style.transition = 'none'; fl.style.opacity = 0.85; requestAnimationFrame(() => { fl.style.transition = 'opacity .5s'; fl.style.opacity = 0; });
+    shake = 0.9; rumble(1, 1, 600); pop.v += CFG.popV * 6;
+    puff(c.clone().setY(0.5), 120, 2.4); puff(c.clone().setY(1.2), 60, 1.6);
+    for (const h of hands) puff(h.pos.clone(), 30, 1.4);
+  }
+  if (finale.launched && t > W + 0.4) for (let i = 0; i < 2; i++) puff(centroid().clone(), 3, 0.5); // 飛んでいく生地から、粉がこぼれる
+  if (t > W + 2.5) finale = null;
+}
 const pop = { s: 0, v: 0 };
 function updateHands(dt) {
   readPadImpulse();
@@ -439,7 +484,8 @@ function updateHands(dt) {
   if (!done && !failing && parts.length) addProg(CFG.kneadGain * Math.min(L.I, R.I) * dt);
   // 生地の流れ：右が強いと右へ、左が強いと左へ。こね上がって扉が開いたら、両方の強さで奥へ
   drift.x = CFG.driftK * (R.I - L.I); // 右側のボタンが多いと右へ、左側が多いと左へ（押した側へ流れる）
-  drift.z = done && ovenOpen ? -CFG.ovenDrift * Math.min(L.I, R.I) : 0;
+  drift.z = 0; // こね上がった後は、同時押しで押し出す（勝手には流れない）
+  updateFinale(dt);
   for (const h of hands) {
     const f = Math.min(1, dt * 22); // すばやく、でも少しなめらかに
     h.vel.set((h.tx - h.pos.x) * f / dt, (h.ty - h.pos.y) * f / dt, (h.tz - h.pos.z) * f / dt);
@@ -456,6 +502,7 @@ function updateHands(dt) {
 
 // ---------------------------------------------------------------- 生地の物理
 function step(dt) {
+  arcT = Math.max(0, arcT - dt);
   const c0 = parts.length ? centroid().clone() : null; // こねる前の生地の位置
   const s = CFG.spacing, pr = s * 0.5, g = CFG.gravity * dt * dt, n = parts.length, k = prog / 100;
   const stiff = CFG.stiff + CFG.firmUp * k;
@@ -463,7 +510,8 @@ function step(dt) {
   for (const pt of parts) {
     const p = pt.p, q = pt.q; pt.pressed = false; pt.w = pt.by ? 0 : 1;
     if (pt.by) { q.copy(p); continue; }
-    const vx = (p.x - q.x) * CFG.damping, vy = (p.y - q.y) * CFG.damping, vz = (p.z - q.z) * CFG.damping;
+    const dmp = arcT > 0 ? 1 : CFG.damping; // オーブンへ飛んでいる間は、空気で減速しない
+    const vx = (p.x - q.x) * dmp, vy = (p.y - q.y) * dmp, vz = (p.z - q.z) * dmp;
     const dx = c.x - p.x, dz = c.z - p.z;
     q.copy(p); if (p.y < floorAt(p) + 0.6) { p.x += (drift.x - CFG.gravity * CFG.slide * tilt.x) * dt * dt; p.z += (drift.z - CFG.gravity * CFG.slide * tilt.z) * dt * dt; } // 生地の流れ・傾いたまな板で低い方へ滑る（下の方だけ）
     p.x += vx + dx * ten; p.y += vy - g + (done ? Math.max(-1, 0.9 - p.y) * ten * 0.6 : 0); p.z += vz + dz * ten;
@@ -535,7 +583,7 @@ function step(dt) {
     if (inOven(pt.p)) { pt.p.z -= CFG.chute * dt * dt; pt.p.z = Math.max(pt.p.z, -CFG.BD - CFG.ovenGap - 2.6); } // 扉の上は、オーブンへ滑りこむ
     if (pt.p.y <= floorAt(pt.p) + 0.02) { const f = onBoard(pt.p) ? fr : frO; pt.q.x += (pt.p.x - pt.q.x) * f; pt.q.z += (pt.p.z - pt.q.z) * f; if (pt.q.y < pt.p.y) pt.q.y = pt.p.y; }
     // 速すぎる動きをおさえる
-    const vx = pt.p.x - pt.q.x, vy = pt.p.y - pt.q.y, vz = pt.p.z - pt.q.z, v = Math.hypot(vx, vy, vz); if (v > 0.3) { const f = 0.3 / v; pt.q.set(pt.p.x - vx * f, pt.p.y - vy * f, pt.p.z - vz * f); }
+    const vx = pt.p.x - pt.q.x, vy = pt.p.y - pt.q.y, vz = pt.p.z - pt.q.z, v = Math.hypot(vx, vy, vz); if (v > 0.3 && arcT <= 0) { const f = 0.3 / v; pt.q.set(pt.p.x - vx * f, pt.p.y - vy * f, pt.p.z - vz * f); }
   }
   // 塑性・切れる・くっつく
   const pl = Math.min(1, CFG.plast * dt);
@@ -731,7 +779,7 @@ function resize() {
   const k = Math.max(1, 1.35 / camera.aspect); CAM.set(0, 7.4, 6.2).sub(LOOK).multiplyScalar(k).add(LOOK);
 }
 addEventListener('resize', resize); resize();
-const G = window.G = { need, needAll, CFG, L, R, hands, get parts() { return parts; }, get links() { return links; }, get prog() { return prog; }, setProg: v => { prog = v; }, addProg, get orient() { return orient; }, get failing() { return failing; }, get ovenOpen() { return ovenOpen; }, get bread() { return bread; }, centroid, extentAlong, last: null,
+const G = window.G = { get finale() { return finale; }, get finReady() { return finReady; }, need, needAll, CFG, L, R, hands, get parts() { return parts; }, get links() { return links; }, get prog() { return prog; }, setProg: v => { prog = v; }, addProg, get orient() { return orient; }, get failing() { return failing; }, get ovenOpen() { return ovenOpen; }, get bread() { return bread; }, centroid, extentAlong, last: null,
   tick: n => { for (let i = 0; i < n; i++) sim(1 / 60); } };
 function sim(dt) {
   updateHands(dt);
