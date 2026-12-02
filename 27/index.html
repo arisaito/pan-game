@@ -106,8 +106,10 @@ const CFG = {
   boxReach: 1.2,                // 箱の端からこの距離（上から見て。手首から指先までのどこか）でつまむと、手が箱へ下りて調味料をつまむ
   boxDip: 0.45,                 // 箱へ下りている時間
   speckOut: 0.46,               // 粒を生地の表面へ出す量
-  needIn: 1.0,                  // 必須の調味料を、まな板の角からどれだけ内側に出すか
-  needR: 0.75,                  // 生地がここまで近づくと、取れる
+  needIn: 2.0,                  // 必須の調味料を、まな板の角からどれだけ内側に出すか
+  needR: 0.85,                  // 生地がここまで近づくと、押されて逃げる
+  needHit: 1.8,                 // 叩きつけた時に、生地のどこかがこの距離にあれば、取れる
+  needPush: 9, needFric: 5,     // 押された時の逃げやすさ・止まりやすさ
   needNext: 0.7,                // 取ってから、次が出るまで
   touchR: 0.6,                  // つまんだ調味料が、生地にこの近さまで来たら加わる
   popK: 260, popD: 9, popV: 4.2, // 加わった時のポヨン（バネの強さ・おさまりやすさ・はじめの勢い）
@@ -125,7 +127,11 @@ const CFG = {
   rollSoft: 14,                 // 転がしている間、生地がやわらかくなる強さ
   rollKeep: 10,                 // 転がした形を、生地が覚える速さ（丸く戻らなくなる）
   rollGain: 0.9,                // 転がした距離に対して進む、こね具合
+  rollNeed: 4,                  // フランスパンになるには、これだけ転がす（前後に動かした距離）
   baguetteAt: 1.5,              // 長さ÷太さがこれ以上なら、フランスパン
+  // オーブンへ投げる
+  arcMinV: 3,                   // 扉が開いている時、これより速く奥へ投げると、弧を描いてオーブンへ飛ぶ
+  arcTime: 0.72,                // オーブンに届くまでの時間（長いほど高い弧）
   // 叩きつけ
   slamSpeed: 7,                 // これより速く下ろして生地がまな板に当たると「叩きつけ」
   slamGain: 7.5,                  // 1回の叩きつけで進むこね具合（強いほど少し多い）
@@ -416,7 +422,7 @@ function spawnDough(drop) {
     if (d < s * 1.5) springs.push({ a: parts[i], b: parts[j], rest0: d, rest: d, near: true });
     else if (d < s * 1.9) springs.push({ a: parts[i], b: parts[j], rest0: d, rest: d, near: false });
   }
-  hand.grabbed = null; failing = 0; clearSeason(); thrownT = 0; boardShape = null; // 新しい生地が降ってきても、叩きつけには数えない
+  hand.grabbed = null; failing = 0; clearSeason(); thrownT = 0; boardShape = null; rollDist = 0; // 新しい生地が降ってきても、叩きつけには数えない
 }
 function resetGame() { Object.assign(table, { tx: 0, vx: 0, tz: 0, vz: 0 }); prog = 0; fails = 0; done = false; startTime = null; closeOven(); clearBread(); spawnDough(false); }
 const centroid = () => { const c = new THREE.Vector3(); for (const p of parts) c.add(p.p); return c.divideScalar(Math.max(1, parts.length)); };
@@ -564,10 +570,20 @@ function updateHand(dt) {
       }
     }
   }
+  // 直前（0.25秒くらい）に奥へ動かした速さ
+  hand.fwd = Math.max(-hand.vel.z, (hand.fwd || 0) - dt * 30);
   // 指を開いたら離す（勢いを引き継ぐ）
   if (!grip && hand.grabbed) {
     for (const pt of hand.grabbed) { pt.held = false; pt.q.copy(pt.p).addScaledVector(hand.vel, -1 / 60); }
     thrownT = CFG.throwWindow; // 離した（投げた）生地がまな板に落ちたら、叩きつけとして数える
+    // オーブンが開いている時に奥へ投げたら、弧を描いてオーブンの中へ飛んでいく
+    if (ovenOpen && hand.fwd > CFG.arcMinV && parts.length) { // 指を開くのが少し遅れて手が止まっていても、直前に奥へ動かしていればよい
+      const c = centroid(), T = CFG.arcTime, g = CFG.gravity;
+      arcTo.set(THREE.MathUtils.clamp(c.x + hand.vel.x * 0.12, -CFG.ovenW + 1.3, CFG.ovenW - 1.3), 0.6, -CFG.BD - CFG.ovenGap - 1.7);
+      const vx = (arcTo.x - c.x) / T, vz = (arcTo.z - c.z) / T, vy = (arcTo.y - c.y) / T + 0.5 * g * T;
+      for (const pt of parts) pt.q.set(pt.p.x - vx / 60, pt.p.y - vy / 60, pt.p.z - vz / 60);
+      arcT = T + 0.25; rumble(0.4, 0.5, 120);
+    }
     hand.grabbed = null;
   }
   hand.wasGrip = grip;
@@ -576,16 +592,20 @@ function updateHand(dt) {
 // =====================================================================
 // 物理
 // =====================================================================
+let rollDist = 0; // この生地を転がした距離
+let arcT = 0; const arcTo = new THREE.Vector3(); // オーブンへ弧を描いて飛んでいる間
 let slamCool = 0, thrownT = 0, noPressT = 0, rolling = 0, rollBuzz = 0;
 // 転がす形：親指はのばしたまま、ほかの4本を曲げる（げんこつの背で、生地を前後に転がす）
 const rollPose = () => hand.bend[0] < 0.5 && Math.min(hand.bend[1], hand.bend[2], hand.bend[3], hand.bend[4]) > 0.45;
 function step(dt) {
+  arcT = Math.max(0, arcT - dt);
   const stiffNow = CFG.stiff + CFG.firmUp * prog / 100; // まとまるほど、しっかりして形がくずれにくい
   const pr = CFG.spacing * 0.5, minD = CFG.spacing * 0.85, g = CFG.gravity * dt * dt;
   for (const pt of parts) {
     if (pt.held) continue;
     const p = pt.p, q = pt.q;
-    const vx = (p.x - q.x) * CFG.damping, vy = (p.y - q.y) * CFG.damping, vz = (p.z - q.z) * CFG.damping;
+    const dmp = arcT > 0 ? 1 : CFG.damping; // 弧を描いている間は、空気で減速しない（ねらった所に届く）
+    const vx = (p.x - q.x) * dmp, vy = (p.y - q.y) * dmp, vz = (p.z - q.z) * dmp;
     q.copy(p); p.x += vx; p.y += vy - g; p.z += vz;
   }
   // 叩きつけ判定のため、まな板に当たる前の下向きの速さ
@@ -627,7 +647,7 @@ function step(dt) {
     }
     // 開いた手（つかんでいない手）の手のひらが生地を押しのける
     const rollingNow = rollPose() && Math.abs(hand.vel.z) > CFG.rollMinV;
-    if (!hand.grabbed && noPressT <= 0) {
+    if (!hand.grabbed && noPressT <= 0 && arcT <= 0) { // オーブンへ飛んでいる生地は、手のひらで押さえない
       const R = CFG.palmR;
       for (const pt of parts) {
         const dx = pt.p.x - tmpP.x, dz = pt.p.z - tmpP.z;
@@ -672,6 +692,7 @@ function step(dt) {
       // 転がしている間は、生地がやわらかく形を変え、その形を覚える（丸く戻らない）
       for (const sp2 of springs) { const len = sp2.a.p.distanceTo(sp2.b.p); sp2.rest += (len - sp2.rest) * Math.min(1, CFG.rollSoft * dt); sp2.rest0 += (sp2.rest - sp2.rest0) * Math.min(1, CFG.rollKeep * dt); }
       if (!done) addProg(CFG.rollGain * rolling * dt);
+      rollDist += rolling * dt;
       rollBuzz -= dt; if (rollBuzz <= 0) { rollBuzz = 0.12; rumble(0.1, 0.25, 70); puff(tmpP.clone().setY(0.4), 3, 0.35); } // 転がっている目印
     }
   }
@@ -695,7 +716,7 @@ function step(dt) {
   }
   // ---- 叩きつけ：つかんだまま勢いよく下ろして、生地がまな板に当たった ----
   slamCool = Math.max(0, slamCool - dt); thrownT = Math.max(0, thrownT - dt); noPressT = Math.max(0, noPressT - dt);
-  if (!failing && !done && slamCool <= 0) {
+  if (!failing && slamCool <= 0) { // こね上がった後も叩きつけられる（こね具合はもう増えないが、四隅の調味料は取れる）
     // つかんだまま叩きつけた時か、投げた生地が落ちた時だけ
     const v = hand.grabbed ? handSpeedDown : thrownT > 0 && impactN >= 3 ? impact / impactN : 0;
     let touch = false;
@@ -703,6 +724,7 @@ function step(dt) {
     else touch = impactN >= 3;
     if (touch && v > CFG.slamSpeed) {
       slamCool = 0.35; thrownT = 0;
+      needSlam(); // 四隅の調味料の上なら、練りこんで取る
       const k = Math.min(2, v / CFG.slamSpeed);
       addProg(CFG.slamGain * k);
       shake = Math.max(shake, 0.25 + 0.15 * k); rumble(0.6 + 0.2 * k, 0.6, 160);
@@ -807,7 +829,7 @@ function doughShape() {
 }
 let bakeShape = null, boardShape = null, shapeT = 0; // boardShape：最後にまな板の上に置いてあった時の形（つかんで投げる間に形が変わっても、これで焼く）
 function startBake() {
-  bakeShape = boardShape || doughShape(); bakeShape.kind = bakeShape.aspect >= CFG.baguetteAt ? 'baguette' : 'round';
+  bakeShape = boardShape || doughShape(); bakeShape.kind = bakeShape.aspect >= CFG.baguetteAt && rollDist >= CFG.rollNeed ? 'baguette' : 'round'; // 細長くても、転がしていなければ丸パン（叩きつけでつぶれただけ）
   // 生地がオーブンに入った：中が赤く光って、しばらくすると焼き上がったパンが真ん中に出てくる
   if (hand.grabbed) { for (const pt of hand.grabbed) pt.held = false; hand.grabbed = null; }
   parts = []; springs = [];
@@ -930,6 +952,7 @@ function needMesh(kind) {
 }
 const needCorner = i => new THREE.Vector3((i & 1 ? 1 : -1) * (CFG.BW - CFG.needIn), 0, (i & 2 ? 1 : -1) * (CFG.BD - CFG.needIn));
 function spawnNeed() {
+  need.vx = need.vz = 0; need.fall = false;
   if (need.item) { needGroup.remove(need.item); need.item = null; }
   if (need.n >= NEED.length) return;
   let c; do c = Math.floor(Math.random() * 4); while (c === need.corner);
@@ -945,14 +968,34 @@ function updateNeed(dt) {
   it.scale.setScalar(Math.max(0.01, back));
   it.position.y = boardY(it.position.x, it.position.z) + Math.max(0, Math.sin(need.t * 3)) * 0.06; // 少しはねて目立つ
   it.rotation.y += dt * 0.6;
+  // 落ちている途中（まな板から押し出された）：消えたら、別の隅にもう一度出る
+  if (need.fall) {
+    need.vy -= CFG.gravity * dt; it.position.y = need.fy += need.vy * dt; it.position.x += need.vx * dt; it.position.z += need.vz * dt; it.rotation.x += dt * 4;
+    if (need.fy < -6) { needGroup.remove(it); need.item = null; need.fall = false; need.wait = CFG.needNext; }
+    return;
+  }
+  it.position.y = boardY(it.position.x, it.position.z) + Math.max(0, Math.sin(need.t * 3)) * 0.06; // 少しはねて目立つ
   if (failing || !parts.length || baking) return;
+  // 生地がふれても取れない。押されて、ずるっと逃げる（取るには、上で叩きつける）
   for (const pt of parts) {
-    if (Math.hypot(pt.p.x - it.position.x, pt.p.z - it.position.z) < CFG.needR && pt.p.y < it.position.y + 1.3) {
+    const dx = it.position.x - pt.p.x, dz = it.position.z - pt.p.z, d = Math.hypot(dx, dz);
+    if (d < CFG.needR && d > 1e-4 && !pt.held && pt.p.y < it.position.y + 0.6) { const f = (CFG.needR - d) / d; need.vx += dx * f * CFG.needPush; need.vz += dz * f * CFG.needPush; }
+  }
+  it.position.x += need.vx * dt; it.position.z += need.vz * dt;
+  const fr = Math.exp(-CFG.needFric * dt); need.vx *= fr; need.vz *= fr;
+  if (Math.abs(it.position.x) > CFG.BW || Math.abs(it.position.z) > CFG.BD) { need.fall = true; need.fy = it.position.y; need.vy = 1.5; rumble(0.2, 0.3, 80); } // まな板から落ちた
+}
+// 叩きつけた時（投げた生地の着地も）：生地のどこかが調味料の近くにあれば、練りこまれて取れる（だいたい当たっていればよい）
+function needSlam() {
+  const it = need.item; if (!it || need.fall || need.t < 0.3) return;
+  const pr = CFG.spacing * 0.5;
+  for (const pt of parts) {
+    if (Math.hypot(pt.p.x - it.position.x, pt.p.z - it.position.z) < CFG.needHit) {
       addSeason(NEED[need.n], it.position.clone().setY(it.position.y + 0.3));
-      puff(it.position.clone().setY(0.4), 24, 0.9); rumble(0.7, 0.9, 180);
+      puff(it.position.clone().setY(0.4), 30, 1.1); rumble(0.9, 1, 220);
       needGroup.remove(it); need.item = null; need.n++;
       if (needAll()) { if (done) openOven(); } else need.wait = CFG.needNext;
-      break;
+      return;
     }
   }
 }
@@ -1223,7 +1266,7 @@ function hud() {
     '5本全部曲げるとつかむ → 持ち上げて叩きつける\n' +
     'オーブンのダイヤルは親指と人差し指（LT＋LB）でつまんで、スティック左右で回す（左右どちらでも）\n' +
     '左右の箱でLT＋LBだけ押すと調味料をつまむ → 生地にふれさせる\n' +
-    'まな板の四隅に出る調味料（4つ）に生地をふれさせて取る\n' +
+    'まな板の四隅に出る調味料（4つ）は、その上で叩きつけて取る（引きずると逃げる）\n' +
     'こね上がって4つそろうと扉が開く → 奥のオーブンへ投げ入れる\n' +
     '親指以外を曲げて（LB＋RB＋RT）低く押さえ、左スティック上下で前後にこねると細長く → フランスパン\n' +
     'Yボタン：焼いたパンを並べる（つかんで、奥の箱へ投げ入れる）';

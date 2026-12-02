@@ -98,8 +98,10 @@ const CFG = {
   boxReach: 1.2,                // 箱の端からこの距離（上から見て。手首から指先までのどこか）でつまむと、手が箱へ下りて調味料をつまむ
   boxDip: 0.45,                 // 箱へ下りている時間
   speckOut: 0.46,               // 粒を生地の表面へ出す量
-  needIn: 1.0,                  // 必須の調味料を、まな板の角からどれだけ内側に出すか
-  needR: 0.75,                  // 生地がここまで近づくと、取れる
+  needIn: 2.0,                  // 必須の調味料を、まな板の角からどれだけ内側に出すか
+  needR: 0.85,                  // 生地がここまで近づくと、押されて逃げる
+  needHit: 1.8,                 // 叩きつけた時に、生地のどこかがこの距離にあれば、取れる
+  needPush: 9, needFric: 5,     // 押された時の逃げやすさ・止まりやすさ
   needNext: 0.7,                // 取ってから、次が出るまで
   touchR: 0.6,                  // つまんだ調味料が、生地にこの近さまで来たら加わる
   popK: 260, popD: 9, popV: 4.2, // 加わった時のポヨン（バネの強さ・おさまりやすさ・はじめの勢い）
@@ -645,7 +647,7 @@ function step(dt) {
   }
   // ---- 叩きつけ：つかんだまま勢いよく下ろして、生地がまな板に当たった ----
   slamCool = Math.max(0, slamCool - dt); thrownT = Math.max(0, thrownT - dt); noPressT = Math.max(0, noPressT - dt);
-  if (!failing && !done && slamCool <= 0) {
+  if (!failing && slamCool <= 0) { // こね上がった後も叩きつけられる（こね具合はもう増えないが、四隅の調味料は取れる）
     // つかんだまま叩きつけた時か、投げた生地が落ちた時だけ
     const v = hand.grabbed ? handSpeedDown : thrownT > 0 && impactN >= 3 ? impact / impactN : 0;
     let touch = false;
@@ -653,6 +655,7 @@ function step(dt) {
     else touch = impactN >= 3;
     if (touch && v > CFG.slamSpeed) {
       slamCool = 0.35; thrownT = 0;
+      needSlam(); // 四隅の調味料の上なら、練りこんで取る
       const k = Math.min(2, v / CFG.slamSpeed);
       addProg(CFG.slamGain * k);
       shake = Math.max(shake, 0.25 + 0.15 * k); rumble(0.6 + 0.2 * k, 0.6, 160);
@@ -868,6 +871,7 @@ function needMesh(kind) {
 }
 const needCorner = i => new THREE.Vector3((i & 1 ? 1 : -1) * (CFG.BW - CFG.needIn), 0, (i & 2 ? 1 : -1) * (CFG.BD - CFG.needIn));
 function spawnNeed() {
+  need.vx = need.vz = 0; need.fall = false;
   if (need.item) { needGroup.remove(need.item); need.item = null; }
   if (need.n >= NEED.length) return;
   let c; do c = Math.floor(Math.random() * 4); while (c === need.corner);
@@ -883,14 +887,34 @@ function updateNeed(dt) {
   it.scale.setScalar(Math.max(0.01, back));
   it.position.y = boardY(it.position.x, it.position.z) + Math.max(0, Math.sin(need.t * 3)) * 0.06; // 少しはねて目立つ
   it.rotation.y += dt * 0.6;
+  // 落ちている途中（まな板から押し出された）：消えたら、別の隅にもう一度出る
+  if (need.fall) {
+    need.vy -= CFG.gravity * dt; it.position.y = need.fy += need.vy * dt; it.position.x += need.vx * dt; it.position.z += need.vz * dt; it.rotation.x += dt * 4;
+    if (need.fy < -6) { needGroup.remove(it); need.item = null; need.fall = false; need.wait = CFG.needNext; }
+    return;
+  }
+  it.position.y = boardY(it.position.x, it.position.z) + Math.max(0, Math.sin(need.t * 3)) * 0.06; // 少しはねて目立つ
   if (failing || !parts.length || baking) return;
+  // 生地がふれても取れない。押されて、ずるっと逃げる（取るには、上で叩きつける）
   for (const pt of parts) {
-    if (Math.hypot(pt.p.x - it.position.x, pt.p.z - it.position.z) < CFG.needR && pt.p.y < it.position.y + 1.3) {
+    const dx = it.position.x - pt.p.x, dz = it.position.z - pt.p.z, d = Math.hypot(dx, dz);
+    if (d < CFG.needR && d > 1e-4 && !pt.held && pt.p.y < it.position.y + 0.6) { const f = (CFG.needR - d) / d; need.vx += dx * f * CFG.needPush; need.vz += dz * f * CFG.needPush; }
+  }
+  it.position.x += need.vx * dt; it.position.z += need.vz * dt;
+  const fr = Math.exp(-CFG.needFric * dt); need.vx *= fr; need.vz *= fr;
+  if (Math.abs(it.position.x) > CFG.BW || Math.abs(it.position.z) > CFG.BD) { need.fall = true; need.fy = it.position.y; need.vy = 1.5; rumble(0.2, 0.3, 80); } // まな板から落ちた
+}
+// 叩きつけた時（投げた生地の着地も）：生地のどこかが調味料の近くにあれば、練りこまれて取れる（だいたい当たっていればよい）
+function needSlam() {
+  const it = need.item; if (!it || need.fall || need.t < 0.3) return;
+  const pr = CFG.spacing * 0.5;
+  for (const pt of parts) {
+    if (Math.hypot(pt.p.x - it.position.x, pt.p.z - it.position.z) < CFG.needHit) {
       addSeason(NEED[need.n], it.position.clone().setY(it.position.y + 0.3));
-      puff(it.position.clone().setY(0.4), 24, 0.9); rumble(0.7, 0.9, 180);
+      puff(it.position.clone().setY(0.4), 30, 1.1); rumble(0.9, 1, 220);
       needGroup.remove(it); need.item = null; need.n++;
       if (needAll()) { if (done) openOven(); } else need.wait = CFG.needNext;
-      break;
+      return;
     }
   }
 }
@@ -899,24 +923,41 @@ function updateNeed(dt) {
 // =====================================================================
 const breads = []; // { g, p, v, state: 'board' | 'crate' | 'lost', held, o }
 const shelf = { on: false, yPrev: false, held: null, prevGrip: false };
-function makeBread(color) {
+// パンの形：丸パン（クープが十字）／フランスパン（細長く、ななめのクープ）。s は大きさ
+function breadBody(kind, len, mat, s) {
+  const g = new THREE.Group();
+  if (kind === 'baguette') {
+    const r = 0.62, body = new THREE.Mesh(new THREE.CapsuleGeometry(r * s, Math.max(0.2, len - 2 * r) * s, 8, 20), mat);
+    body.rotation.z = Math.PI / 2; body.scale.set(1, 1, 0.82); body.position.y = r * 0.82 * s; g.add(body); // 少し平たい棒
+    const n = Math.max(3, Math.round(len / 1.3));
+    for (let i = 0; i < n; i++) { const w = new THREE.Group(), c = new THREE.Mesh(new THREE.CapsuleGeometry(0.08 * s, 0.75 * s, 4, 8), cutMat); c.rotation.x = Math.PI / 2; w.add(c); w.rotation.y = 0.75; w.position.set(((i + 0.5) / n - 0.5) * (len - 1.2) * s, r * 1.6 * s, 0); g.add(w); }
+  } else {
+    const body = new THREE.Mesh(new THREE.SphereGeometry(1.6 * s, 24, 16), mat); body.scale.set(1, 0.72, 1); g.add(body);
+    for (const r of [Math.PI / 4, -Math.PI / 4]) { const c = new THREE.Mesh(new THREE.CapsuleGeometry(0.11 * s, 1.4 * s, 4, 8), cutMat); c.rotation.set(Math.PI / 2, 0, r); c.position.y = 1.12 * s; g.add(c); }
+  }
+  return g;
+}
+function makeBread(color, kind, len) {
   const g = new THREE.Group(), s = CFG.breadS;
-  const body = new THREE.Mesh(new THREE.SphereGeometry(1.6 * s, 24, 16), new THREE.MeshStandardMaterial({ color, roughness: 0.55 })); body.scale.set(1, 0.72, 1); g.add(body);
-  for (const r of [Math.PI / 4, -Math.PI / 4]) { const c = new THREE.Mesh(new THREE.CapsuleGeometry(0.11 * s, 1.4 * s, 4, 8), cutMat); c.rotation.set(Math.PI / 2, 0, r); c.position.y = 1.12 * s; g.add(c); }
+  const b = breadBody(kind, len, new THREE.MeshStandardMaterial({ color, roughness: 0.55 }), s);
+  if (kind !== 'baguette') b.position.y = -0.0; else b.position.y = -BH(); // 丸パンは中心が高さ BH、フランスパンは底が板
+  g.add(b);
   g.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
   g.visible = false; scene.add(g); return g;
 }
-function addMadeBread(color) {
-  breads.push({ g: makeBread(color || new THREE.Color('#c47a33')), p: new THREE.Vector3(), v: new THREE.Vector3(), state: 'board', held: false, o: new THREE.Vector3(), spin: 0 });
-  const n = breads.length; $('madeN').textContent = n;
-  const el = $('made'); el.style.transform = 'scale(1.25)'; setTimeout(() => el.style.transform = '', 160);
+function addMadeBread(color, kind = 'round', len = 3) {
+  breads.push({ g: makeBread(color || new THREE.Color('#c47a33'), kind, len), kind, len, p: new THREE.Vector3(), v: new THREE.Vector3(), state: 'board', held: false, o: new THREE.Vector3(), spin: 0 });
+  const n = breads.filter(b => b.kind === kind).length; $(kind === 'baguette' ? 'madeB' : 'madeN').textContent = n;
+  if (kind === 'baguette') $('madeBg').style.display = '';
+  const el = $(kind === 'baguette' ? 'madeBg' : 'madeRg'); el.style.transform = 'scale(1.25)'; setTimeout(() => el.style.transform = '', 160);
   if (shelf.on) layoutShelf();
 }
 // 焼き上がったパンの位置から、右下の数へ、小さなパンが飛んでいく
-function flyToCounter(pos) {
+function flyToCounter(pos, kind) {
   const v = pos.clone().project(camera), x = (v.x + 1) / 2 * innerWidth, y = (1 - v.y) / 2 * innerHeight;
-  const r = $('made').getBoundingClientRect(), e = document.createElement('div');
-  e.className = 'loaf fly'; e.style.transform = `translate(${x - 15}px, ${y - 10}px) scale(2.2)`; document.body.appendChild(e);
+  if (kind === 'baguette') $('madeBg').style.display = '';
+  const r = $(kind === 'baguette' ? 'madeBg' : 'madeRg').getBoundingClientRect(), e = document.createElement('div');
+  e.className = (kind === 'baguette' ? 'baguette' : 'loaf') + ' fly'; e.style.transform = `translate(${x - 15}px, ${y - 10}px) scale(2.2)`; document.body.appendChild(e);
   requestAnimationFrame(() => requestAnimationFrame(() => { e.style.transform = `translate(${r.left + 12}px, ${r.top + r.height / 2 - 10}px) scale(1)`; }));
   setTimeout(() => e.remove(), 650);
 }
@@ -934,9 +975,12 @@ const BR = () => 0.75 * CFG.breadS / 0.5;   // パン同士・壁との当たり
 const BH = () => 0.58 * CFG.breadS / 0.5;   // 置いた時の中心の高さ
 const inCrate = p => Math.abs(p.x - CFG.crate.x) < CFG.crateW / 2 && Math.abs(p.z - CFG.crate.z) < CFG.crateD / 2;
 function layoutShelf() {
-  // まな板の手前から、横に並べる（箱に入れたパンは、そのまま箱の中）
-  const list = breads.filter(b => b.state === 'board' && !b.held), cols = 6, sx = 1.9, sz = 1.8;
-  list.forEach((b, i) => { const r = Math.floor(i / cols), c = i % cols; b.p.set((c - (cols - 1) / 2) * sx, BH(), 2.6 - r * sz); b.v.set(0, 0, 0); b.g.rotation.set(0, (Math.random() - .5) * 0.4, 0); });
+  // まな板の手前から並べる：フランスパンは2本ずつ、丸パンは6個ずつ（箱に入れたパンは、そのまま箱の中）
+  let z = 2.6;
+  const bag = breads.filter(b => b.state === 'board' && !b.held && b.kind === 'baguette'), rnd = breads.filter(b => b.state === 'board' && !b.held && b.kind !== 'baguette');
+  bag.forEach((b, i) => { const c = i % 2; if (i && !c) z -= 1.5; b.p.set((c - 0.5) * 5, BH(), z); b.v.set(0, 0, 0); b.g.rotation.set(0, (Math.random() - .5) * 0.2, 0); });
+  if (bag.length) z -= 1.7;
+  rnd.forEach((b, i) => { const c = i % 6; if (i && !c) z -= 1.8; b.p.set((c - 2.5) * 1.9, BH(), z); b.v.set(0, 0, 0); b.g.rotation.set(0, (Math.random() - .5) * 0.4, 0); });
 }
 function toggleShelf() {
   shelf.on = !shelf.on; rumble(0.2, 0.3, 60);
@@ -1138,7 +1182,7 @@ function hud() {
     '5本全部曲げるとつかむ → 持ち上げて叩きつける\n' +
     'オーブンのダイヤルは親指と人差し指でつまんで、スティック左右で回す（左右どちらでも）\n' +
     '左右の箱でLTだけ押すと調味料をつまむ → 生地にふれさせる\n' +
-    'まな板の四隅に出る調味料（4つ）に生地をふれさせて取る\n' +
+    'まな板の四隅に出る調味料（4つ）は、その上で叩きつけて取る（引きずると逃げる）\n' +
     'こね上がって4つそろうと扉が開く → 奥のオーブンへ投げ入れる\n' +
     'Yボタン：焼いたパンを並べる（つかんで、奥の箱へ投げ入れる）';
 }
