@@ -13,6 +13,8 @@
   #dbg input { vertical-align: middle; margin: 0 4px 0 0; }
   #dbar { position: fixed; width: 120px; padding: 4px; border-radius: 8px; background: rgba(20,12,6,.55); transform: translate(-50%, -100%); pointer-events: none; transition: opacity .2s; }
   #bar { height: 10px; border-radius: 5px; background: rgba(0,0,0,.45); overflow: hidden; }
+  #need { display: flex; justify-content: center; gap: 6px; margin-top: 4px; }
+  #need i { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid rgba(255,240,220,.55); box-sizing: border-box; transition: background .2s, transform .2s; }
   #barFill { height: 100%; width: 0; background: linear-gradient(90deg,#d8c39a,#f4d28a,#ffb347); }
   #note { position: fixed; left: 50%; top: 40%; transform: translate(-50%, -50%); font-size: 14px; color: #ffb38a; display: none; text-align: center; line-height: 1.7; white-space: pre-line; }
 </style>
@@ -24,11 +26,12 @@
 </script>
 </head>
 <body>
-<div id="dbar"><div id="bar"><div id="barFill"></div></div></div>
+<div id="dbar"><div id="bar"><div id="barFill"></div></div><div id="need"><i></i><i></i><i></i><i></i></div></div>
 <div id="help">ゲームパッドの左半分（左スティック・十字キー・LB・LT…）＝左手
 右半分（右スティック・ABXY・RB・RT…）＝右手
 たくさん入力するほど、その手が強くこねる。左右そろえないと、多く押した側へ生地が流れる
-こね上がったら、そのまま入力し続けて奥のオーブンへ押しこむ
+まな板の四隅に出る調味料（4つ）に、生地を流してふれさせて取る
+こね上がって4つそろうと扉が開く → 入力し続けて奥のオーブンへ押しこむ
 （キーボード：左半分のキー＝左手、右半分のキー＝右手。Escでやり直し）</div>
 <div id="note"></div>
 <script type="module">
@@ -95,6 +98,8 @@ const CFG = {
   foldMove: 0.6,                // 中心へこれだけ動かしたら「折り返した」
   baseExt: 2.2, stretchFull: 0.5, // もとの大きさ（直径）／もとの1.5倍まで伸ばすと満点
   sameDir: 0.3,                 // 前と同じ向きに折った時の効き（1＝減らない）
+  // 必須の調味料（まな板の四隅に1つずつ出る。生地がふれると取れる）
+  needIn: 1.0, needR: 0.7, needNext: 0.7, // 角からどれだけ内側に出すか／取れる近さ／次が出るまで
   // まな板・オーブン
   BW: 4.2, BD: 2.8, ovenGap: 2.2, ovenW: 2.8, chute: 9, FALL_FRAC: 0.5,
   deadzone: 0.12,
@@ -264,6 +269,7 @@ let parts = [], links = new Map(), prog = 0, failing = 0, shake = 0, done = fals
 const keyOf = (i, j) => i * 1000 + j;
 function link(i, j, d) { links.set(keyOf(i, j), { i, j, rest: d, rest0: d, near: d < CFG.spacing * 1.5 }); }
 function spawnDough(drop) {
+  if (typeof resetNeed === 'function') resetNeed();
   Object.assign(tilt, { x: 0, z: 0, ux: 0, uz: 0 });
   releaseAll(); parts = []; links = new Map(); orient = 0; lastFold = null; failing = 0;
   const s = CFG.spacing, A = CFG.doughR, B = CFG.doughRY;
@@ -563,7 +569,65 @@ function step(dt) {
 function addProg(v) {
   if (done) return;
   prog = Math.min(100, prog + v);
-  if (prog >= 100) { done = true; rumble(1, 1, 400); puff(centroid().clone().setY(1), 60, 1.4); ovenOpen = true; }
+  if (prog >= 100) { done = true; rumble(1, 1, 400); puff(centroid().clone().setY(1), 60, 1.4); if (needAll()) ovenOpen = true; } // 必須の調味料が4つそろうまで、扉は開かない
+}
+
+// ---------------------------------------------------------------- 必須の調味料：まな板の四隅のどこかに1つずつ出る。押し方で生地を流して、ふれさせると取れる
+const NEED = [{ name: '塩', color: '#ffffff' }, { name: '砂糖', color: '#f1e2bd' }, { name: 'イースト', color: '#a07a4a' }, { name: 'バター', color: '#f3d24f' }].map(q => ({ ...q, col: new THREE.Color(q.color) }));
+const need = { n: 0, corner: -1, t: 0, item: null, wait: 0 };
+const needGroup = new THREE.Group(); scene.add(needGroup);
+function needMesh(q) {
+  const g = new THREE.Group(), mat = new THREE.MeshStandardMaterial({ color: q.color, roughness: 0.8, flatShading: true });
+  if (q.name === 'バター') { const m = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.38, 0.55), new THREE.MeshStandardMaterial({ color: q.color, roughness: 0.4 })); m.position.y = 0.19; g.add(m); }
+  else {
+    const m = new THREE.Mesh(new THREE.ConeGeometry(0.55, 0.38, 10), mat); m.position.y = 0.19; g.add(m);
+    for (let i = 0; i < 14; i++) { const a = Math.random() * 6.28, r = 0.4 + Math.random() * 0.35, b = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.07, 0.07), mat); b.position.set(Math.cos(a) * r, 0.04, Math.sin(a) * r); b.rotation.y = a; g.add(b); }
+  }
+  g.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+  return g;
+}
+const needCorner = i => new THREE.Vector3((i & 1 ? 1 : -1) * (CFG.BW - CFG.needIn), 0, (i & 2 ? 1 : -1) * (CFG.BD - CFG.needIn));
+function spawnNeed() {
+  if (need.item) { needGroup.remove(need.item); need.item = null; }
+  if (need.n >= NEED.length) return;
+  let c; do c = Math.floor(Math.random() * 4); while (c === need.corner);
+  need.corner = c; need.t = 0; need.item = needMesh(NEED[need.n]); need.item.position.copy(needCorner(c)); needGroup.add(need.item);
+}
+function resetNeed() { need.n = 0; need.corner = -1; need.wait = 0; specks = []; mixN = 0; spawnNeed(); }
+const needAll = () => need.n >= NEED.length;
+// 取った調味料の粒：生地の表面にくっつく
+const SPECK_MAX = 300, speckMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ roughness: 1 }), SPECK_MAX);
+speckMesh.frustumCulled = false; speckMesh.castShadow = true; speckMesh.setColorAt(0, new THREE.Color('#fff')); speckMesh.count = 0; scene.add(speckMesh);
+let specks = [], mixN = 0;
+const spM = new THREE.Matrix4(), spQ = new THREE.Quaternion(), spA = new THREE.Vector3(0.6, 0.8, 0), spP = new THREE.Vector3(), spR = new THREE.Vector3();
+function addSpecks(q) {
+  const c = centroid().clone(), outer = [...parts].sort((a, b) => b.p.distanceToSquared(c) - a.p.distanceToSquared(c)).slice(0, Math.ceil(parts.length * 0.5));
+  for (let i = 0; i < 40; i++) { const pt = outer[Math.floor(Math.random() * outer.length)], d = pt.p.clone().sub(c); d.y = Math.abs(d.y) * 0.8 + 0.2; d.normalize(); specks.push({ pt, d, col: q.col, r: 0.07 + Math.random() * 0.06 }); }
+  while (specks.length > SPECK_MAX) specks.shift();
+}
+function drawSpecks() {
+  let n = 0;
+  if (parts.length) for (const q of specks) { spP.copy(q.pt.p).addScaledVector(q.d, 0.4); spM.compose(spP, spQ.setFromAxisAngle(spA, n * 1.7), spR.setScalar(q.r)); speckMesh.setMatrixAt(n, spM); speckMesh.setColorAt(n, q.col); n++; }
+  speckMesh.count = n; speckMesh.instanceMatrix.needsUpdate = true; if (speckMesh.instanceColor) speckMesh.instanceColor.needsUpdate = true;
+}
+function updateNeed(dt) {
+  if (need.wait > 0) { need.wait -= dt; if (need.wait <= 0) spawnNeed(); }
+  const it = need.item; if (!it) return;
+  need.t += dt;
+  const k = Math.min(1, need.t / 0.35), back = 1 + 2.2 * (k - 1) ** 3 + 1.2 * (k - 1) ** 2; // ぽんっと出てくる
+  it.scale.setScalar(Math.max(0.01, back));
+  it.position.y = boardH(it.position.x, it.position.z) + Math.max(0, Math.sin(need.t * 3)) * 0.06; // 少しはねて目立つ
+  it.rotation.y += dt * 0.6;
+  if (failing || !parts.length || baking || need.t < 0.35) return;
+  for (const pt of parts) {
+    if (Math.hypot(pt.p.x - it.position.x, pt.p.z - it.position.z) < CFG.needR && pt.p.y < it.position.y + 1.2) {
+      addSpecks(NEED[need.n]); mixN++;
+      puff(it.position.clone().setY(0.4), 26, 1.0); rumble(0.7, 0.9, 180); pop.v += CFG.popV * 2;
+      needGroup.remove(it); need.item = null; need.n++;
+      if (needAll()) { if (done) ovenOpen = true; } else need.wait = CFG.needNext;
+      break;
+    }
+  }
 }
 
 // ---------------------------------------------------------------- オーブン：まとまると扉が倒れて橋になり、生地を押し出して入れる
@@ -648,6 +712,7 @@ function syncScene() {
   // ポヨン：生地の底を支点に、ふくらんで戻る
   if (parts.length) { const c = centroid(); const sxz = 1 + pop.s, sy = 1 - pop.s * 0.6; mc.scale.set(MC_S * sxz, MC_S * sy, MC_S * sxz); mc.position.x = c.x + (mc.position.x - c.x) * sxz; mc.position.z = c.z + (mc.position.z - c.z) * sxz; mc.position.y = (mc.position.y - 0) * sy; } else mc.scale.setScalar(MC_S);
   doughMat.color.copy(DOUGH0).lerp(DOUGH1, k); doughMat.roughness = 0.95 - 0.5 * k;
+  drawSpecks();
   hands.forEach(poseHand);
 }
 const dV = new THREE.Vector3();
@@ -655,6 +720,7 @@ function hud() {
   const el = $('dbar'), show = parts.length && !failing;
   if (show) { const c = centroid(); let top = -9; for (const p of parts) top = Math.max(top, p.p.y); dV.set(c.x, top + 0.7, c.z - 0.6).project(camera); el.style.left = (dV.x + 1) / 2 * innerWidth + 'px'; el.style.top = (1 - dV.y) / 2 * innerHeight + 'px'; }
   el.style.opacity = show ? 1 : 0; $('barFill').style.width = prog + '%';
+  [...document.querySelectorAll('#need i')].forEach((e, i) => { e.style.background = i < need.n ? NEED[i].color : 'transparent'; e.style.transform = i === need.n && need.item ? 'scale(1.3)' : 'scale(1)'; });
 }
 
 // ---------------------------------------------------------------- ループ
@@ -665,13 +731,13 @@ function resize() {
   const k = Math.max(1, 1.35 / camera.aspect); CAM.set(0, 7.4, 6.2).sub(LOOK).multiplyScalar(k).add(LOOK);
 }
 addEventListener('resize', resize); resize();
-const G = window.G = { CFG, L, R, hands, get parts() { return parts; }, get links() { return links; }, get prog() { return prog; }, setProg: v => { prog = v; }, addProg, get orient() { return orient; }, get failing() { return failing; }, get ovenOpen() { return ovenOpen; }, get bread() { return bread; }, centroid, extentAlong, last: null,
+const G = window.G = { need, needAll, CFG, L, R, hands, get parts() { return parts; }, get links() { return links; }, get prog() { return prog; }, setProg: v => { prog = v; }, addProg, get orient() { return orient; }, get failing() { return failing; }, get ovenOpen() { return ovenOpen; }, get bread() { return bread; }, centroid, extentAlong, last: null,
   tick: n => { for (let i = 0; i < n; i++) sim(1 / 60); } };
 function sim(dt) {
   updateHands(dt);
   if (parts.length) step(1 / 60);
   if (failing) { failing -= dt; if (failing <= 0) { failing = 0; spawnDough(true); } }
-  updateFx(dt); updateOven(dt); shake *= Math.exp(-dt * 9);
+  updateFx(dt); updateOven(dt); updateNeed(dt); shake *= Math.exp(-dt * 9);
 }
 resetGame();
 let last = performance.now(), acc = 0;
