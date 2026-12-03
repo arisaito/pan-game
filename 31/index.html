@@ -476,6 +476,9 @@ function makeBread() {
   // 形：いまの生地をならす（よくこねた生地ほど、なめらか）
   const P = new Float32Array(N * 3), T = new Float32Array(N * 3);
   let maxR = 0.1; for (let i = 0; i < N; i++) { P[i * 3] = X[i * 3] - centX; P[i * 3 + 1] = X[i * 3 + 1]; P[i * 3 + 2] = X[i * 3 + 2] - centZ; maxR = Math.max(maxR, Math.hypot(P[i * 3], P[i * 3 + 2])); }
+  // ちょうどいいタイミング（よくこねた・こねすぎていない）なら、多少の凹みや、こねた場所の偏りはゆるす
+  const good = THREE.MathUtils.smoothstep(kc, 0.65, 0.8) * (1 - THREE.MathUtils.smoothstep(over, 0.25, 0.45));
+  for (let i = 0; i < N * 3; i++) P[i] += (BASE[i] - P[i]) * good * 0.75; // きれいな丸へ寄せる
   const iters = 2 + Math.round(kc * 8 * (1 - over * 0.6));
   for (let it = 0; it < iters; it++) { for (let i = 0; i < N; i++) { let ax = 0, ay = 0, az = 0, c = 0; for (let j = NBO[i]; j < NBO[i + 1]; j++) { const n = NB[j] * 3; ax += P[n]; ay += P[n + 1]; az += P[n + 2]; c++; } T[i * 3] = P[i * 3] * 0.5 + ax / c * 0.5; T[i * 3 + 1] = P[i * 3 + 1] * 0.5 + ay / c * 0.5; T[i * 3 + 2] = P[i * 3 + 2] * 0.5 + az / c * 0.5; } P.set(T); }
   const col = new Float32Array(N * 3), cA = new THREE.Color(), seed = Math.random() * 10;
@@ -483,7 +486,7 @@ function makeBread() {
   const flourOn = Math.min(1, S.flour);
   for (let i = 0; i < N; i++) {
     const i3 = i * 3; let x = P[i3], y = P[i3 + 1], z = P[i3 + 2];
-    const f = Math.min(2, kv[i] / mean), ri = rise * (0.5 + 0.5 * f);
+    const f = 1 + (Math.min(2, kv[i] / mean) - 1) * (1 - good * 0.85), ri = rise * (0.5 + 0.5 * f);
     const rho = Math.min(1, Math.hypot(x, z) / maxR);
     // ふくらむ：上へ大きく、横へ少し。まん中が丸く持ち上がる
     x *= 1 + 0.28 * ri; z *= 1 + 0.28 * ri;
