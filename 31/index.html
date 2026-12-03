@@ -83,7 +83,8 @@ const CFG = {
   flourAdd: 0.45, flourMax: 1.6, flourUse: 0.04, // 打ち粉の量
   slipFrom: 0.8,                // 打ち粉がこれ以上で、手が滑りはじめる
   // 生地
-  R: 1.55, H: 0.8, SEGW: 48, SEGH: 30,
+  R: 1.55, H: 0.8, flatR: 1.45, flatH: 0.4,  // こね上がりの大きさ／こね始めの広がり（倍）・高さ（倍）
+  SEGW: 48, SEGH: 30,
   smooth: 0.35, damp: 7,
   BW: 6.6, BD: 4.0, ovenGap: 2.2, ovenW: 2.8,
   deadzone: 0.12,
@@ -130,7 +131,7 @@ const flourMat = new THREE.MeshBasicMaterial({ map: flourTex, transparent: true,
 const flourDisc = new THREE.Mesh(new THREE.PlaneGeometry(6, 6), flourMat); flourDisc.rotation.x = -Math.PI / 2; flourDisc.position.y = 0.01; scene.add(flourDisc);
 
 // ---------------------------------------------------------------- 生地（頂点ごとに、元の形へ戻るばね＋凹みが残る）
-const DOUGH0 = new THREE.Color('#cdb487'), DOUGH1 = new THREE.Color('#fff1d8'), FLOURC = new THREE.Color('#ffffff'), OVERC = new THREE.Color('#d8cdb8');
+const DOUGH0 = new THREE.Color('#c9bda2'), DOUGH1 = new THREE.Color('#fff1d8'), FLOURC = new THREE.Color('#ffffff'), OVERC = new THREE.Color('#d8cdb8');
 const doughMat = new THREE.MeshStandardMaterial({ color: '#cdb487', roughness: 0.95 });
 let geo, N, X, Vv, REST, BASE, NB, NBO, stuck, owner, dough, KV;
 function buildDough() {
@@ -148,22 +149,32 @@ function buildDough() {
   dough = new THREE.Mesh(geo, doughMat); dough.castShadow = true; dough.receiveShadow = true; scene.add(dough);
   stuck = new Int8Array(N); owner = new Int8Array(N);
 }
-let UNIT;
+let UNIT, OUTN, LUMPN;
 function makeBase() { // 生地の大きさ（設定で変えられる）
-  for (let i = 0; i < N; i++) { const x = UNIT[i * 3], y = UNIT[i * 3 + 1], z = UNIT[i * 3 + 2]; BASE[i * 3] = x * CFG.R; BASE[i * 3 + 1] = Math.max(0.02, CFG.H + y * CFG.H); BASE[i * 3 + 2] = z * CFG.R; }
+  if (OUTN) shapeTarget(Math.min(1, S.k), Math.max(0, S.k - 1) / (CFG.kMax - 1));
 }
 buildDough();
 let stAt, stLen, stOff; // くっついた頂点の、手からの位置
 const S = { k: 0, flour: 0, state: 'knead', t: 0, pairD: 0 };
-function resetDough() {
-  const lumps = []; for (let i = 0; i < 9; i++) lumps.push([Math.random() * 2 - 1, Math.random() * 2 - 1, Math.random() * 2 - 1]);
+// 生地がまとまろうとする形：こね始めは平たくべちゃっと、ふちもいびつ。こねるほど高く丸く、なめらかになる。こねすぎると、またゆるんでだれる
+function shapeTarget(k, over) {
+  const f = k * (1 - 0.75 * over), Rk = CFG.R * (CFG.flatR + (1 - CFG.flatR) * f), Hk = CFG.H * (CFG.flatH + (1 - CFG.flatH) * f);
+  const amp = (1 - f) * 0.2 + over * 0.1, lamp = (1 - f) * 0.16 + over * 0.06;
   for (let i = 0; i < N; i++) {
-    let x = BASE[i * 3], y = BASE[i * 3 + 1], z = BASE[i * 3 + 2];
-    let bump = 0; for (const l of lumps) { const d = (x / CFG.R - l[0]) ** 2 + ((y - CFG.H) / CFG.H - l[1]) ** 2 + (z / CFG.R - l[2]) ** 2; bump += Math.exp(-d * 6) * (Math.random() < .5 ? 1 : 0.6); }
-    const s = 1 + bump * lerpK(CFG.lump, 0) * 1.6 + (Math.random() - .5) * 0.06;
-    x *= s; z *= s; y = Math.max(0.02, CFG.H + (y - CFG.H) * s);
-    REST[i * 3] = X[i * 3] = x; REST[i * 3 + 1] = X[i * 3 + 1] = y; REST[i * 3 + 2] = X[i * 3 + 2] = z;
+    const i3 = i * 3, ux = UNIT[i3], uy = UNIT[i3 + 1], uz = UNIT[i3 + 2], s = 1 + amp * OUTN[i] + lamp * LUMPN[i];
+    BASE[i3] = ux * Rk * s; BASE[i3 + 1] = Math.max(0.02, Hk + uy * Hk * (1 + lamp * LUMPN[i])); BASE[i3 + 2] = uz * Rk * s;
   }
+}
+function resetDough() {
+  if (!OUTN) { OUTN = new Float32Array(N); LUMPN = new Float32Array(N); }
+  const ph = [0, 0, 1, 2, 3, 4].map(() => Math.random() * 7), lumps = []; for (let i = 0; i < 10; i++) lumps.push([Math.random() * 2 - 1, Math.random() * 2 - 1, Math.random() * 2 - 1, Math.random() < .5 ? 1 : -0.7]);
+  for (let i = 0; i < N; i++) {
+    const ux = UNIT[i * 3], uy = UNIT[i * 3 + 1], uz = UNIT[i * 3 + 2], a = Math.atan2(uz, ux);
+    OUTN[i] = (Math.sin(2 * a + ph[2]) * 0.5 + Math.sin(3 * a + ph[3]) * 0.35 + Math.sin(5 * a + ph[4]) * 0.2) ; // ふちのいびつさ
+    let b = 0; for (const l of lumps) b += Math.exp(-((ux - l[0]) ** 2 + (uy - l[1]) ** 2 + (uz - l[2]) ** 2) * 5) * l[3]; LUMPN[i] = b; // 表面のでこぼこ
+  }
+  shapeTarget(0, 0);
+  for (let i = 0; i < N * 3; i++) REST[i] = X[i] = BASE[i];
   Vv.fill(0); KV.fill(0); stuck.fill(0); stOff = new Float32Array(N * 3); stAt = new Float32Array(N * 3); stLen = new Float32Array(N);
   Object.assign(S, { k: 0, flour: 0, state: 'knead', t: 0, pairD: 0 }); if (typeof hands !== 'undefined') for (const h of hands) { h.grip = false; h.gripN = 0; }
   dough.position.set(0, 0, 0); dough.visible = true; dough.scale.setScalar(1);
@@ -397,6 +408,7 @@ function step(dt) {
   }
   S.flour = Math.max(0, S.flour - (work * 0.002 + CFG.flourUse * dt));
   // なめらかにする（となりと揃える）・凹みが残る・丸くまとまる
+  shapeTarget(k, over);
   const sm = CFG.smooth;
   for (let i = 0; i < N; i++) {
     if (stuck[i]) continue;
@@ -549,7 +561,7 @@ function syncScene() {
   }
   // こねるほど、白くなめらかでつやが出る。打ち粉で白くなる
   doughMat.color.copy(DOUGH0).lerp(DOUGH1, Math.min(1, S.k)).lerp(OVERC, Math.max(0, S.k - 1) / (CFG.kMax - 1) * 0.5).lerp(FLOURC, Math.min(1, S.flour) * 0.35);
-  doughMat.roughness = 0.95 - 0.45 * Math.min(1, S.k) + Math.max(0, S.k - 1) * 0.6 + Math.min(1, S.flour) * 0.3;
+  doughMat.roughness = 0.95 - 0.6 * Math.min(1, S.k) + Math.max(0, S.k - 1) * 0.6 + Math.min(1, S.flour) * 0.3;
   flourMat.opacity = Math.min(0.85, S.flour * 0.6); flourDisc.position.x = centX; flourDisc.position.z = centZ;
   hands.forEach(poseHand);
 }
@@ -559,7 +571,7 @@ const DEF = JSON.parse(JSON.stringify(CFG));
 // [見出し] または [キー, 名前, 最小, 最大, きざみ, 配列の何番目（こね始め0／こね上がり1）, 変えた後にすること]
 const SETTINGS = [
   ['生地'],
-  ['R', '大きさ（横）', 0.8, 2.6, 0.05, null, 'size'], ['H', '大きさ（高さ）', 0.4, 1.5, 0.05, null, 'size'],
+  ['R', '大きさ（横）', 0.8, 2.6, 0.05, null, 'size'], ['H', '大きさ（高さ）', 0.4, 1.5, 0.05, null, 'size'], ['flatR', 'こね始めの広がり', 1, 2.2, 0.05, null, 'size'], ['flatH', 'こね始めの高さ', 0.15, 1, 0.05, null, 'size'],
   ['kneadRate', 'こねの進みやすさ', 0.02, 0.5, 0.01], ['kMax', 'こねすぎの上限', 1.0, 2.0, 0.05],
   ['手'],
   ['followFree', '手の速さ（空中）', 3, 40, 1], ['follow', '手の速さ（生地の中）', 2, 25, 0.5], ['followY', '上下の速さ', 2, 25, 0.5],
