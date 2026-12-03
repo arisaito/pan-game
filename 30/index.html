@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>30 宙で回す生地 3D</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  canvas { display: block; }
+  body { font-family: "Hiragino Maru Gothic ProN", "Hiragino Sans", system-ui, sans-serif; color: #fff3e0; }
+  #help { position: fixed; left: 12px; bottom: 10px; font-size: 12px; line-height: 1.6; background: rgba(0,0,0,.45); padding: 6px 10px; border-radius: 8px; pointer-events: none; white-space: pre; }
+  #dbar { position: fixed; width: 120px; padding: 4px; border-radius: 8px; background: rgba(20,12,6,.55); transform: translate(-50%, -100%); pointer-events: none; transition: opacity .2s; }
+  #bar { height: 10px; border-radius: 5px; background: rgba(0,0,0,.45); overflow: hidden; }
+  #barFill { height: 100%; width: 0; background: linear-gradient(90deg,#d8c39a,#f4d28a,#ffb347); }
+  #count { position: fixed; right: 16px; bottom: 12px; display: flex; gap: 6px; }
+  #count i { width: 22px; height: 22px; border-radius: 50%; background: radial-gradient(circle at 40% 35%, #f3c07a, #b8732f 70%); box-shadow: 0 0 0 2px rgba(255,255,255,.15); }
+  #flash { position: fixed; inset: 0; background: #fff6e0; opacity: 0; pointer-events: none; }
+  #note { position: fixed; left: 50%; top: 40%; transform: translate(-50%, -50%); font-size: 14px; color: #ffb38a; display: none; text-align: center; line-height: 1.7; white-space: pre-line; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="dbar"><div id="bar"><div id="barFill"></div></div></div>
+<div id="count"></div>
+<div id="flash"></div>
+<div id="help">左スティック：左の手　右スティック：右の手
+LT・RT：手のひらで弾く（左右交互で回る）</div>
+<div id="note"></div>
+<script type="module">
+import * as THREE from 'three';
+import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+const $ = id => document.getElementById(id);
+
+// =====================================================================
+// 30：宙で回す生地（順応ゲーム）
+//   両手のひらの上に生地がのっている。生地はいつも、手の上から滑り落ちようとする（手のふちで少し受け止める）
+//   LT・RT ＝ その手で弾く。左右交互に、回転に合った間隔で弾くと速く回る
+//   ・回すほど安定し、広がる。遅いとたれて落ちる。（速すぎると破れる：CFG.tearOn、いまは無し）
+//   ・手を動かすと生地を引きずるが、速く回っているほど、引きずる向きが横へずれる（こま）
+//   ・片方ばかり弾くと、生地は反対側へ押されていく
+// =====================================================================
+const CFG = {
+  handScale: 2.3,
+  fistY: 2.6, fistTop: 0.32,    // 手の高さ／手の上面（生地の底）
+  homeX: 0.85, homeZ: 0.6,      // スティックを離した時の手の位置（左は -homeX）
+  reachX: 1.5, reachZ: 1.0,     // スティックで動かせる範囲
+  fistFollow: 16,               // 手がスティックに追いつく速さ
+  // 回転
+  kickBase: 0.5, kickGood: 1.7, // 弾いた時に増える回転（基本＋間隔が合った時）
+  kickSame: 0.25,               // 同じ側を続けて弾いた時
+  beatMin: 0.22, beatMax: 0.7,  // 弾く間隔のちょうどよさ（半回転の時間。この範囲に収める）
+  beatWidth: 0.35,              // 間隔のずれの許し具合
+  spinFric: 0.45, spinDrag: 0.4,// 回転が落ちる速さ（比例分／一定分）
+  // バランス
+  instab: 2.0, instabW: 3.0,    // 中心から外へ滑ろうとする強さ（止まっていると強い／回るほど弱い）
+  noise: 0.6,                   // ゆらぎ
+  couple: 2.2,                  // 手の動きに生地が引きずられる強さ
+  precess: 5,                   // この回転の速さで、引きずる向きが45°ずれる
+  precessMax: 1.2,              // ずれの最大（ラジアン）
+  kickPush: 0.75,               // 弾いた時に、生地が反対側へ押される速さ
+  slideDamp: 1.2,
+  edgeX: 0.35, edgeZ: 0.62,     // 手の外側にはみ出してよい量（横）／前後
+  tipTime: 0.35,                // ふちを越えてから落ちるまで
+  wallK: 30, wallD: 8, wallW: 0.55, // 手のふち（指・親指）が受け止める：押し戻す強さ／外向きの勢いを殺す強さ／受け止められる幅
+  holdTime: 1.6,                // ふちで受け止めていられる時間（ずっと乗せたままだと、ずり落ちる）
+  // 広がり・たれ・破れ
+  r0: 1.0, rGoal: 2.4, vol: 1.7,
+  stretchK: 0.02, stretchMin: 3.5,
+  tearOn: false,                // 速すぎると破れる（いまは無し）
+  tearW: 12.5, tearPow: 0.8, tearTime: 0.35, tearWarn: 0.85,
+  sagK: 0.45, sagW: 2.2, sagCrit: 0.9, sagTime: 1.6,
+  // 台・オーブン
+  BW: 6.6, BD: 4.0, ovenGap: 2.2, ovenW: 2.8,
+  deadzone: 0.12,
+};
+
+// ---------------------------------------------------------------- three.js
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(2, devicePixelRatio));
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene(); scene.background = new THREE.Color('#000000');
+const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 200);
+scene.add(new THREE.HemisphereLight('#fff4e0', '#3a2a1c', 1.0));
+const sun = new THREE.DirectionalLight('#fff1dc', 1.6);
+sun.position.set(-4, 16, 5); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -12, right: 12, top: 12, bottom: -12, near: 1, far: 40 });
+scene.add(sun);
+function woodTexture(w, h, base, seed0) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const b = c.getContext('2d');
+  b.fillStyle = base; b.fillRect(0, 0, w, h);
+  let seed = seed0; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 80; i++) {
+    const y0 = rnd() * h, amp = 2 + rnd() * 8, freq = 0.003 + rnd() * 0.008, ph = rnd() * 6;
+    b.strokeStyle = `rgba(${110 + rnd() * 40 | 0},${65 + rnd() * 30 | 0},25,${0.06 + rnd() * 0.14})`;
+    b.lineWidth = 1 + rnd() * 3; b.beginPath();
+    for (let x = 0; x <= w; x += 8) { const y = y0 + Math.sin(x * freq + ph) * amp; x ? b.lineTo(x, y) : b.moveTo(x, y); }
+    b.stroke();
+  }
+  for (let i = 0; i < 2000; i++) { b.fillStyle = `rgba(255,252,240,${rnd() * 0.22})`; b.beginPath(); b.arc(rnd() * w, rnd() * h, rnd() * 2.2, 0, 7); b.fill(); }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t;
+}
+{
+  const top = new THREE.MeshStandardMaterial({ map: woodTexture(1600, 1000, '#d9ab72', 7), roughness: 0.75 });
+  const side = new THREE.MeshStandardMaterial({ color: '#b98650', roughness: 0.8 });
+  const m = new THREE.Mesh(new THREE.BoxGeometry(CFG.BW * 2, 0.5, CFG.BD * 2), [side, side, top, side, side, side]);
+  m.position.y = -0.25; m.receiveShadow = true; scene.add(m);
+}
+// 生地の模様（回っているのが見えるように、粉と気泡）
+function doughTexture() {
+  const c = document.createElement('canvas'); c.width = 512; c.height = 256;
+  const b = c.getContext('2d'); b.fillStyle = '#fff'; b.fillRect(0, 0, 512, 256);
+  let seed = 11; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 260; i++) { b.fillStyle = `rgba(150,110,60,${0.08 + rnd() * 0.18})`; b.beginPath(); b.ellipse(rnd() * 512, rnd() * 256, 2 + rnd() * 7, 1.5 + rnd() * 4, 0, 0, 7); b.fill(); }
+  for (let i = 0; i < 900; i++) { b.fillStyle = `rgba(255,255,255,${0.3 + rnd() * 0.5})`; b.fillRect(rnd() * 512, rnd() * 256, 2, 2); }
+  for (let k = 0; k < 6; k++) { b.fillStyle = 'rgba(140,95,50,.22)'; b.fillRect(k * 512 / 6, 0, 10, 256); } // 回転がわかる筋
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const doughMat = new THREE.MeshStandardMaterial({ color: '#e6d2a8', map: doughTexture(), roughness: 0.8 });
+const DOUGH0 = new THREE.Color('#d9bf8e'), DOUGH1 = new THREE.Color('#fff2da'), THIN = new THREE.Color('#fff9f2');
+const SEG = 56, RINGS = 18;
+const doughGeo = new THREE.SphereGeometry(1, SEG, RINGS);
+const base = doughGeo.attributes.position.array.slice();
+const dough = new THREE.Mesh(doughGeo, doughMat); dough.castShadow = true; dough.receiveShadow = true; scene.add(dough);
+// 破れた時の、ふたつの切れはし
+const halves = [0, 1].map(i => { const m = new THREE.Mesh(new THREE.SphereGeometry(1, 28, 10, i * Math.PI, Math.PI), doughMat); m.castShadow = true; m.visible = false; scene.add(m); return m; });
+
+// ---------------------------------------------------------------- 手（リグ入りの手を握った形で）
+const FINGER_BONES = []; for (let f = 1; f <= 5; f++) for (let k = 1; k <= 3; k++) FINGER_BONES.push(f + '-' + k);
+const handMat = new THREE.MeshStandardMaterial({ color: '#f4f4f0', roughness: 0.6 });
+function makeHand(side) {
+  const h = { side, pos: new THREE.Vector3(side * CFG.homeX, CFG.fistY, CFG.homeZ), vel: new THREE.Vector3(), hop: 0, hopV: 0, tilt: 0, roll: 0, trigPrev: false, root: new THREE.Group(), rig: null };
+  h.root.rotation.order = 'YXZ'; scene.add(h.root);
+  const orient = new THREE.Group(); h.root.add(orient);
+  orient.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(new THREE.Vector3(-1, 0, 0), new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, -1, 0)));
+  h.mirror = new THREE.Group(); orient.add(h.mirror);
+  return h;
+}
+const L = makeHand(-1), R = makeHand(1), hands = [L, R];
+function attachRig(h, obj) {
+  obj.updateMatrixWorld(true);
+  const bone = n => obj.getObjectByName(n), wp = n => bone(n).getWorldPosition(new THREE.Vector3());
+  const nextOf = n => n.endsWith('-3') ? n + '_end' : n.slice(0, 2) + (+n[2] + 1);
+  const skinned = []; obj.traverse(o => { if (o.isSkinnedMesh) skinned.push(o); });
+  for (const m of skinned) {
+    const g = m.geometry.clone(); g.deleteAttribute('skinIndex'); g.deleteAttribute('skinWeight');
+    const mesh = new THREE.Mesh(g, handMat); mesh.castShadow = true; mesh.applyMatrix4(m.matrixWorld);
+    const c = new THREE.Box3().setFromObject(mesh).getCenter(new THREE.Vector3());
+    let best = 'Body', bd = Infinity;
+    for (const n of FINGER_BONES) {
+      const a = wp(n), ab = wp(nextOf(n)).sub(a), t = THREE.MathUtils.clamp(c.clone().sub(a).dot(ab) / ab.lengthSq(), 0, 1);
+      const d = c.distanceTo(a.addScaledVector(ab, t)); if (d < bd) { bd = d; best = n; }
+    }
+    if (m.name === 'Cube') best = 'Body';
+    if (m.name === 'Cube001') best = '1-1';
+    obj.add(mesh); bone(best).attach(mesh); m.parent.remove(m);
+  }
+  obj.updateMatrixWorld(true);
+  const palmN = new THREE.Vector3(0, 0, 1);
+  const toward = wp('3-1').sub(wp('1-2')).normalize().add(palmN.clone().multiplyScalar(0.6)).normalize();
+  h.rig = {};
+  for (const n of FINGER_BONES) {
+    const b = bone(n), dir = wp(nextOf(n)).sub(wp(n)).normalize();
+    const axisL = new THREE.Vector3().crossVectors(dir, n[0] === '1' ? toward : palmN).normalize().applyQuaternion(b.getWorldQuaternion(new THREE.Quaternion()).invert());
+    h.rig[n] = { b, rest: b.quaternion.clone(), axisL };
+  }
+  const s = CFG.handScale / 850;
+  h.mirror.scale.set(h.side > 0 ? -s : s, s, s);
+  h.mirror.position.set(0, -290 * s, -20 * s);
+  h.mirror.add(obj);
+  const qT = new THREE.Quaternion();
+  for (const n in h.rig) { const r = h.rig[n], a = n[0] === '1' ? 0.15 : (n.endsWith('-1') ? 0.22 : 0.18); r.b.quaternion.copy(r.rest).multiply(qT.setFromAxisAngle(r.axisL, a)); } // 手のひらを少しくぼませる
+}
+for (const h of hands) new FBXLoader().load('../assets/rigged-hand.fbx', o => attachRig(h, o), undefined, e => {
+  $('note').style.display = 'block';
+  $('note').textContent = '手のモデルを読み込めませんでした。\nローカルサーバーで開いてください（例：pan-game フォルダで python3 -m http.server）'; console.error(e);
+});
+
+// ---------------------------------------------------------------- 入力
+const keys = {};
+addEventListener('keydown', e => { keys[e.code] = true; if (e.code === 'KeyR') newDough(); if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault(); });
+addEventListener('keyup', e => { keys[e.code] = false; });
+const stickRead = (x, y) => { const m = Math.hypot(x, y); if (m < CFG.deadzone) return [0, 0]; const k = Math.min(1, (m - CFG.deadzone) / (1 - CFG.deadzone)) / m; return [x * k, y * k]; };
+let curPad = null, startPrev = false;
+function readInput() {
+  let pad = null; for (const p of (navigator.getGamepads ? navigator.getGamepads() : [])) if (p && p.connected) { pad = p; break; }
+  curPad = pad;
+  const inp = { lx: 0, lz: 0, rx: 0, rz: 0, lK: false, rK: false };
+  if (pad) {
+    const b = i => pad.buttons[i] ? pad.buttons[i].value : 0;
+    [inp.lx, inp.lz] = stickRead(pad.axes[0] || 0, pad.axes[1] || 0);
+    [inp.rx, inp.rz] = stickRead(pad.axes[2] || 0, pad.axes[3] || 0);
+    inp.lK = b(6) > 0.5; inp.rK = b(7) > 0.5;
+    const st = b(9) > 0.5; if (st && !startPrev) newDough(); startPrev = st;
+  }
+  const k = c => keys[c] ? 1 : 0; // キーボード：WASD＋Q（左）／矢印＋P（右）
+  inp.lx += k('KeyD') - k('KeyA'); inp.lz += k('KeyS') - k('KeyW');
+  inp.rx += k('ArrowRight') - k('ArrowLeft'); inp.rz += k('ArrowDown') - k('ArrowUp');
+  if (keys.KeyQ) inp.lK = true; if (keys.KeyP) inp.rK = true;
+  if (window.__inp) Object.assign(inp, window.__inp);
+  return inp;
+}
+function rumble(strong, weak, ms) {
+  const act = curPad && curPad.vibrationActuator;
+  if (act && act.playEffect) act.playEffect('dual-rumble', { duration: ms, strongMagnitude: Math.min(1, strong), weakMagnitude: Math.min(1, weak) }).catch(() => {});
+}
+
+// ---------------------------------------------------------------- 生地の状態
+// state：'drop'（上から落ちてくる）'spin'（手の上）'fall'（落ちた）'tear'（破れた）'toss'（オーブンへ）'bake'
+const D = { state: 'drop', P: new THREE.Vector3(), v: new THREE.Vector3(), r: 1, w: 0, th: 0, tip: 0, sag: 0, sagT: 0, over: 0, tilt: new THREE.Vector2(), tiltV: new THREE.Vector2(), hop: 0, hopV: 0, t: 0, lastSide: 0, lastT: -9, done: false, noise: new THREE.Vector2(), why: '' };
+let baked = 0, shake = 0;
+const S = new THREE.Vector3(), SV = new THREE.Vector3(), Sprev = new THREE.Vector3();
+const thick = () => CFG.vol / (Math.PI * D.r * D.r) * 1.0 + 0.06; // 広がるほど薄い
+const tearW = () => CFG.tearW * Math.pow(CFG.r0 / D.r, CFG.tearPow);
+const sagOf = () => CFG.sagK * (D.r / CFG.r0) ** 2 / (1 + (D.w / CFG.sagW) ** 2);
+const prog = () => THREE.MathUtils.clamp((D.r - CFG.r0) / (CFG.rGoal - CFG.r0), 0, 1) * 100;
+function newDough() {
+  Object.assign(D, { hold: 0, state: 'drop', r: CFG.r0, w: 0, th: 0, tip: 0, sag: 0, sagT: 0, over: 0, hop: 0, hopV: 0, t: 0, lastSide: 0, lastT: -9, done: false });
+  D.P.set((L.pos.x + R.pos.x) / 2, 7, (L.pos.z + R.pos.z) / 2); D.v.set(0, 0, 0); D.tilt.set(0, 0); D.tiltV.set(0, 0);
+  dough.visible = true; halves.forEach(m => m.visible = false); ovenOpen = false;
+}
+
+// ---------------------------------------------------------------- 手と入力
+function kick(h) {
+  h.hopV = 5.5; puff(V(h.pos.x, h.pos.y + 0.3, h.pos.z), 6, 0.35);
+  if (D.state !== 'spin') return;
+  if (D.done) { toss(); return; }
+  const now = D.t, side = h.side;
+  let add;
+  if (D.lastSide === -side) {
+    const ideal = THREE.MathUtils.clamp(Math.PI / Math.max(D.w, 0.01), CFG.beatMin, CFG.beatMax), dtB = now - D.lastT;
+    const q = Math.exp(-(Math.log(Math.max(0.05, dtB) / ideal) ** 2) / CFG.beatWidth);
+    add = CFG.kickBase + CFG.kickGood * q;
+    if (q > 0.7) puffRing(0.5 + q * 0.5);
+  } else add = CFG.kickSame;
+  D.w += add; D.lastSide = side; D.lastT = now;
+  // 弾いた側から、反対側へ押される（回転が速いほど、横へずれる）
+  pushRot(-side * CFG.kickPush, 0);
+  D.hopV = 2.2; D.tiltV.x += -side * 0.9;
+  rumble(0.15 + add * 0.08, 0.3, 60);
+}
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+function precAngle() { return Math.min(CFG.precessMax, Math.atan(D.w / CFG.precess)); }
+function pushRot(x, z) { const a = precAngle(), c = Math.cos(a), s = Math.sin(a); D.v.x += x * c - z * s; D.v.z += x * s + z * c; }
+function updateHands(dt) {
+  const inp = readInput();
+  for (const [h, sx, sz, k] of [[L, inp.lx, inp.lz, inp.lK], [R, inp.rx, inp.rz, inp.rK]]) {
+    const tx = h.side * CFG.homeX + sx * CFG.reachX, tz = CFG.homeZ + sz * CFG.reachZ;
+    const nx = h.pos.x + (tx - h.pos.x) * Math.min(1, dt * CFG.fistFollow), nz = h.pos.z + (tz - h.pos.z) * Math.min(1, dt * CFG.fistFollow);
+    h.vel.set((nx - h.pos.x) / dt, 0, (nz - h.pos.z) / dt); h.pos.x = nx; h.pos.z = nz;
+    if (k && !h.trigPrev) kick(h); h.trigPrev = k;
+    h.hopV += (-260 * h.hop - 18 * h.hopV) * dt; h.hop += h.hopV * dt;
+    h.pos.y = CFG.fistY + h.hop;
+    h.root.position.copy(h.pos);
+    h.tilt += (THREE.MathUtils.clamp(-h.hop * 1.2 + h.vel.z * 0.02, -0.5, 0.5) - h.tilt) * Math.min(1, dt * 12);
+    h.roll += (THREE.MathUtils.clamp(-h.vel.x * 0.04, -0.4, 0.4) - h.roll) * Math.min(1, dt * 10);
+    h.root.rotation.set(-h.tilt, h.side * 0.15, h.roll + Math.PI); // 手のひらを上に
+  }
+  Sprev.copy(S); S.addVectors(L.pos, R.pos).multiplyScalar(0.5); SV.subVectors(S, Sprev).divideScalar(dt);
+}
+
+// ---------------------------------------------------------------- 生地の動き
+function stepDough(dt) {
+  D.t += dt;
+  const top = CFG.fistY + CFG.fistTop;
+  if (D.state === 'drop') {
+    D.v.y -= 30 * dt; D.P.addScaledVector(D.v, dt);
+    D.P.x += (S.x - D.P.x) * Math.min(1, dt * 6); D.P.z += (S.z - D.P.z) * Math.min(1, dt * 6);
+    if (D.P.y <= top) { D.P.y = top; D.v.set(0, 0, 0); D.state = 'spin'; D.hopV = -2; puff(D.P, 20, 0.5); rumble(0.4, 0.2, 90); }
+    return;
+  }
+  if (D.state === 'spin') {
+    const w = D.w, sep = Math.abs(R.pos.x - L.pos.x);
+    // 回転：いつも落ちていく
+    D.w = Math.max(0, D.w - (CFG.spinFric * D.w + CFG.spinDrag) * dt); D.th += D.w * dt;
+    // 中心から外へ滑ろうとする（回るほど弱く）。手の間がせまいと横に不安定
+    const ox = D.P.x - S.x, oz = D.P.z - S.z;
+    const a = CFG.instab / (1 + (w / CFG.instabW) ** 2);
+    const ax = a * (1 + 1.0 / (sep + 0.3));
+    D.noise.x += ((Math.random() - .5) * 2 * CFG.noise - D.noise.x) * Math.min(1, dt * 3);
+    D.noise.y += ((Math.random() - .5) * 2 * CFG.noise - D.noise.y) * Math.min(1, dt * 3);
+    const nk = 1 / (1 + w * 0.15);
+    D.v.x += (ax * ox + D.noise.x * nk) * dt; D.v.z += (a * oz + D.noise.y * nk) * dt;
+    // 手の動きに引きずられる（回っていると向きが横へずれる）
+    const pa = precAngle(), c = Math.cos(pa), s = Math.sin(pa);
+    const fx = SV.x * c - SV.z * s, fz = SV.x * s + SV.z * c;
+    const kc = Math.min(1, CFG.couple * dt);
+    D.v.x += (fx - D.v.x) * kc; D.v.z += (fz - D.v.z) * kc;
+    D.v.x *= Math.exp(-CFG.slideDamp * dt); D.v.z *= Math.exp(-CFG.slideDamp * dt);
+    D.P.x += D.v.x * dt; D.P.z += D.v.z * dt;
+    // 弾まれる
+    D.hopV += (-120 * D.hop - 9 * D.hopV) * dt; D.hop += D.hopV * dt; if (D.hop < 0) { D.hop = 0; D.hopV = Math.max(0, D.hopV); }
+    D.P.y = top + D.hop + Math.max(L.hop, R.hop) * 0.5;
+    // 傾き（はみ出した向きへ）
+    const nx = D.P.x - S.x, nz = D.P.z - S.z;
+    D.tiltV.x += (-nx * 0.6 - D.tilt.x * 30) * dt * 1; D.tiltV.y += (nz * 0.6 - D.tilt.y * 30) * dt;
+    D.tiltV.multiplyScalar(Math.exp(-6 * dt)); D.tilt.addScaledVector(D.tiltV, dt * 3);
+    // 広がる
+    if (D.w > CFG.stretchMin) D.r = Math.min(CFG.rGoal + 0.15, D.r + CFG.stretchK * (D.w - CFG.stretchMin) ** 2 * dt);
+    if (!D.done && D.r >= CFG.rGoal) finish();
+    // 落ちる：手の外へはみ出す／手の間から抜ける
+    const ex = Math.min(sep / 2 + CFG.edgeX, D.r * 0.9), ez = Math.min(CFG.edgeZ + D.r * 0.1, D.r * 0.9);
+    const outX = Math.abs(nx) - ex, outZ = Math.abs(nz) - ez, through = sep - D.r * 1.95;
+    // 手のふち（指先・親指・手首）が受け止める：はみ出すほど押し戻し、外向きの勢いを殺す
+    if (outX > 0) { const sg = Math.sign(nx); D.v.x -= sg * CFG.wallK * outX * dt; if (D.v.x * sg > 0) D.v.x *= Math.exp(-CFG.wallD * dt); }
+    if (outZ > 0) { const sg = Math.sign(nz); D.v.z -= sg * CFG.wallK * outZ * dt; if (D.v.z * sg > 0) D.v.z *= Math.exp(-CFG.wallD * dt); }
+    if ((outX > 0 || outZ > 0) && !D.wallHit) { D.wallHit = true; rumble(0.25, 0.1, 50); } else if (outX <= 0 && outZ <= 0) D.wallHit = false;
+    if (outX > 0 || outZ > 0) { D.hold = (D.hold || 0) + dt; D.hb = (D.hb || 0) - dt; if (D.hb <= 0) { D.hb = 0.25 - D.hold * 0.1; rumble(0.1 + D.hold * 0.3, 0.1, 40); } if (D.hold > CFG.holdTime) return fall('edge'); } else D.hold = Math.max(0, (D.hold || 0) - dt * 1.5);
+    if (outX > CFG.wallW || outZ > CFG.wallW || through > 0) { D.tip += dt; if (D.tip > CFG.tipTime) return fall(through > 0 ? 'through' : 'edge'); } else D.tip = Math.max(0, D.tip - dt * 2);
+    // たれる：遅いと、ふちが手の下へたれて、ずり落ちる
+    D.sag = sagOf();
+    if (D.sag > CFG.sagCrit) { D.sagT += dt; if (D.sagT > CFG.sagTime) return fall('sag'); } else D.sagT = Math.max(0, D.sagT - dt * 2);
+    // 破れる：速すぎる
+    if (CFG.tearOn && D.w > tearW()) { D.over += dt; if (D.over > CFG.tearTime) return tear(); } else D.over = Math.max(0, D.over - dt);
+    if (CFG.tearOn && D.w > tearW() * CFG.tearWarn) { D.buzz = (D.buzz || 0) - dt; if (D.buzz <= 0) { D.buzz = 0.08; rumble(0.1, 0.6 * (D.w / tearW()), 70); } }
+    // 速く回ると、ふちから粉が飛ぶ
+    D.fl = (D.fl || 0) + dt * Math.max(0, D.w - 3) * 4;
+    while (D.fl > 1) { D.fl -= 1; const a = Math.random() * 7; spark(D.P.x + Math.cos(a) * D.r, D.P.y, D.P.z + Math.sin(a) * D.r, -Math.sin(a) * D.w * 0.35 + Math.cos(a) * 0.8, 0.8, Math.cos(a) * D.w * 0.35 + Math.sin(a) * 0.8); }
+    return;
+  }
+  if (D.state === 'fall') {
+    D.v.y -= 30 * dt; D.P.addScaledVector(D.v, dt); D.th += D.w * dt; D.w *= Math.exp(-2 * dt);
+    D.tilt.x += D.flop.x * dt; D.tilt.y += D.flop.y * dt; D.sag = Math.min(2.2, D.sag + dt * 3);
+    const floor = 0.08 + thick() * 0.3;
+    if (D.P.y < floor) {
+      if (!D.landed) { D.landed = true; puff(D.P, 50, 1.2); shake = 0.6; rumble(1, 0.8, 260); flash(0.25); }
+      D.P.y = floor; D.v.set(0, 0, 0); D.flop.set(0, 0); D.tilt.multiplyScalar(0.5); D.sag = 0.3;
+    }
+    if (D.t > 1.6) newDough();
+    return;
+  }
+  if (D.state === 'tear') {
+    for (const m of halves) { const u = m.userData; u.v.y -= 30 * dt; m.position.addScaledVector(u.v, dt); m.rotation.x += u.s.x * dt; m.rotation.z += u.s.z * dt; if (m.position.y < 0.15) { m.position.y = 0.15; if (!u.landed) { u.landed = true; puff(m.position, 25, 0.9); shake = 0.45; rumble(0.9, 0.6, 200); } u.v.set(0, 0, 0); u.s.set(0, 0, 0); } }
+    if (D.t > 1.8) newDough();
+    return;
+  }
+  if (D.state === 'toss') {
+    const T = 1.0, k = Math.min(1, D.t / T);
+    D.P.lerpVectors(D.from, D.to, k); D.P.y += Math.sin(k * Math.PI) * 4.5; D.th += D.w * dt; D.w = Math.max(D.w, 8);
+    D.tilt.set(0.25 * Math.sin(k * 6), 0);
+    if (k >= 1) { D.state = 'bake'; D.t = 0; dough.visible = false; ovenOpen = false; puff(D.to, 40, 1.0); rumble(0.7, 0.5, 200); shake = 0.4; }
+    return;
+  }
+  if (D.state === 'bake') {
+    if (D.t < 1.6) inner.emissive.set('#ff6a1a').multiplyScalar(0.6 + 0.4 * Math.sin(D.t * 12));
+    else if (!bread) {
+      inner.emissive.set('#000'); bread = makeFlatbread(D.r); bread.position.set(0, 1.0, -0.4); bread.userData.t = 0; scene.add(bread);
+      puff(bread.position, 70, 1.5); rumble(0.9, 0.9, 260); flash(0.5); baked++; $('count').insertAdjacentHTML('beforeend', '<i></i>');
+    }
+    if (bread) { const t = bread.userData.t += dt; bread.scale.setScalar(0.3 + 0.7 * (1 - (1 - Math.min(1, t / 0.35)) ** 3)); bread.rotation.y = t * 0.5; bread.rotation.x = 0.5; if (t > 3) { scene.remove(bread); bread = null; newDough(); } }
+  }
+}
+function fall(why) {
+  D.state = 'fall'; D.t = 0; D.landed = false; D.why = why;
+  const nx = D.P.x - S.x, nz = D.P.z - S.z, l = Math.hypot(nx, nz) || 1;
+  D.v.set(nx / l * 2.5, 1.0, nz / l * 2.5); if (why === 'through') D.v.set(0, -1, 0);
+  D.flop = new THREE.Vector2(-nx / l * 3, nz / l * 3); rumble(0.5, 0.3, 120);
+}
+function tear() {
+  D.state = 'tear'; D.t = 0; dough.visible = false; flash(0.35); shake = 0.5; rumble(1, 1, 300);
+  const h = thick();
+  halves.forEach((m, i) => {
+    const sg = i ? 1 : -1, a = D.th;
+    m.visible = true; m.scale.set(D.r, h * 0.5, D.r); m.position.copy(D.P); m.rotation.set(0, -a, 0);
+    m.userData = { v: V(Math.cos(a) * sg * 4 + (Math.random() - .5), 3, -Math.sin(a) * sg * 4), s: V(sg * 4, 0, sg * 3), landed: false };
+  });
+  for (let i = 0; i < 40; i++) { const a = Math.random() * 7; spark(D.P.x, D.P.y, D.P.z, Math.cos(a) * 5, 2 + Math.random() * 3, Math.sin(a) * 5); }
+}
+function finish() {
+  D.done = true; ovenOpen = true; flash(0.55); shake = 0.35; rumble(1, 1, 350); puffRing(1.6);
+  for (let i = 0; i < 60; i++) { const a = Math.random() * 7; spark(D.P.x + Math.cos(a) * D.r, D.P.y, D.P.z + Math.sin(a) * D.r, Math.cos(a) * 6, 3 + Math.random() * 3, Math.sin(a) * 6); }
+}
+function toss() {
+  D.state = 'toss'; D.t = 0; D.from = D.P.clone(); D.to = V(0, 0.9, -CFG.BD - CFG.ovenGap - 1.4);
+  hands.forEach(h => h.hopV = 9); flash(0.3); shake = 0.3; rumble(0.8, 0.6, 200); puff(D.P, 30, 0.8);
+}
+
+// ---------------------------------------------------------------- 生地の形（ふちのたれ・傾き・回転）
+const tmp = new THREE.Vector3();
+function shapeDough() {
+  const pos = doughGeo.attributes.position, arr = pos.array, h = thick(), r = D.r;
+  const c = Math.cos(D.th), s = Math.sin(D.th);
+  // 手（生地から見た位置）
+  const lx = L.pos.x - D.P.x, lz = L.pos.z - D.P.z, rx = R.pos.x - D.P.x, rz = R.pos.z - D.P.z;
+  const sagAmt = D.state === 'spin' ? Math.min(1.4, D.sag) : D.sag, thin = D.state === 'spin' && CFG.tearOn ? THREE.MathUtils.clamp((D.w / tearW() - 0.7) / 0.3, 0, 1) : 0;
+  for (let i = 0; i < arr.length; i += 3) {
+    const bx = base[i], by = base[i + 1], bz = base[i + 2];
+    let x = (bx * c - bz * s) * r, z = (bx * s + bz * c) * r;
+    // 手を結ぶ線からの遠さで、たれる
+    const ex = rx - lx, ez = rz - lz, el = ex * ex + ez * ez || 1;
+    const t = THREE.MathUtils.clamp(((x - lx) * ex + (z - lz) * ez) / el, 0, 1);
+    const d = Math.hypot(x - (lx + ex * t), z - (lz + ez * t)) / Math.max(0.5, r);
+    let y = by * h * 0.5 * (1 - thin * 0.6 * (1 - Math.hypot(bx, bz))) - sagAmt * d * d * 1.1;
+    arr[i] = x; arr[i + 1] = y; arr[i + 2] = z;
+  }
+  pos.needsUpdate = true; doughGeo.computeVertexNormals();
+  const hk = D.state === 'spin' ? (D.hold || 0) / CFG.holdTime * 0.45 : 0, onx = D.P.x - S.x, onz = D.P.z - S.z, ol = Math.hypot(onx, onz) || 1; // ふちに乗っている間、そちらへ傾いていく
+  dough.position.copy(D.P); dough.rotation.set(D.tilt.y * 0.35 + hk * onz / ol, 0, D.tilt.x * 0.35 - hk * onx / ol);
+  doughMat.color.copy(DOUGH0).lerp(DOUGH1, prog() / 100).lerp(THIN, thin * 0.8);
+  doughMat.emissive.setRGB(thin * 0.25, thin * 0.12, thin * 0.08);
+}
+
+// ---------------------------------------------------------------- オーブン
+let ovenOpen = false, doorOpen = 0, bread = null;
+const oven = new THREE.Group(), inner = new THREE.MeshStandardMaterial({ color: '#140805', roughness: 1, emissive: '#000' });
+const door = new THREE.Group();
+{
+  const body = new THREE.MeshStandardMaterial({ color: '#6b3a26', roughness: 0.7 });
+  const mw = CFG.ovenW, W = 2 * mw + 1.2, H = 3.4, Dp = 3.0, mh = 2.3;
+  const add = (geo, mat, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = m.receiveShadow = true; oven.add(m); };
+  add(new THREE.BoxGeometry(W, H, 0.4), body, 0, H / 2, -Dp); add(new THREE.BoxGeometry(W, 0.4, Dp), body, 0, H, -Dp / 2);
+  for (const sg of [-1, 1]) add(new THREE.BoxGeometry((W - 2 * mw) / 2, H, Dp), body, sg * (mw + (W - 2 * mw) / 4), H / 2, -Dp / 2);
+  add(new THREE.BoxGeometry(2 * mw, H - mh, 0.5), body, 0, mh + (H - mh) / 2, -0.25);
+  add(new THREE.BoxGeometry(W, 3, Dp), body, 0, -1.55, -Dp / 2);
+  add(new THREE.PlaneGeometry(2 * mw, mh), inner, 0, mh / 2, -Dp + 0.25);
+  door.position.set(0, 0.02, 0.06); oven.add(door);
+  const dm = new THREE.Mesh(new THREE.BoxGeometry(2 * mw, mh, 0.08), new THREE.MeshStandardMaterial({ color: '#4a2a1c', roughness: 0.5, metalness: 0.2 })); dm.position.y = mh / 2; dm.castShadow = dm.receiveShadow = true; door.add(dm);
+  const hd = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, mw * 1.2, 10), new THREE.MeshStandardMaterial({ color: '#c9c3b8', metalness: 0.7, roughness: 0.3 })); hd.rotation.z = Math.PI / 2; hd.position.set(0, mh - 0.35, 0.14); door.add(hd);
+}
+oven.position.set(0, 0, -CFG.BD - CFG.ovenGap); scene.add(oven);
+function makeFlatbread(r) {
+  const c = document.createElement('canvas'); c.width = c.height = 256; const b = c.getContext('2d');
+  const g = b.createRadialGradient(128, 128, 20, 128, 128, 128); g.addColorStop(0, '#e9b56a'); g.addColorStop(0.8, '#c98a3e'); g.addColorStop(1, '#8a4f1e');
+  b.fillStyle = g; b.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 60; i++) { b.fillStyle = `rgba(90,45,15,${0.2 + Math.random() * 0.4})`; b.beginPath(); b.arc(Math.random() * 256, Math.random() * 256, 2 + Math.random() * 8, 0, 7); b.fill(); }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.75, r * 0.7, 0.28, 48), [new THREE.MeshStandardMaterial({ color: '#a8632a', roughness: 0.7 }), new THREE.MeshStandardMaterial({ map: t, roughness: 0.7 }), new THREE.MeshStandardMaterial({ color: '#c98a3e' })]);
+  m.castShadow = true; const gr = new THREE.Group(); gr.add(m); return gr;
+}
+
+// ---------------------------------------------------------------- 演出
+const PN = 600;
+const pPos = new Float32Array(PN * 3).fill(-100), pVel = new Float32Array(PN * 3), pLife = new Float32Array(PN);
+const pGeo = new THREE.BufferGeometry(); pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+scene.add(new THREE.Points(pGeo, new THREE.PointsMaterial({ color: '#fffaf0', size: 0.1, transparent: true, opacity: 0.85, depthWrite: false })));
+let pNext = 0;
+function spark(x, y, z, vx, vy, vz, life = 0.6 + Math.random() * 0.5) {
+  const j = pNext; pNext = (pNext + 1) % PN;
+  pPos[j * 3] = x; pPos[j * 3 + 1] = y; pPos[j * 3 + 2] = z; pVel[j * 3] = vx; pVel[j * 3 + 1] = vy; pVel[j * 3 + 2] = vz; pLife[j] = life;
+}
+function puff(at, n, power) {
+  for (let i = 0; i < n; i++) { const a = Math.random() * Math.PI * 2, sp = (1 + Math.random() * 3) * power; spark(at.x + Math.cos(a) * 0.5, Math.max(0.05, at.y), at.z + Math.sin(a) * 0.5, Math.cos(a) * sp, 1 + Math.random() * 2.5 * power, Math.sin(a) * sp); }
+}
+// 気持ちよく弾けた時：生地のふちから輪になって粉が飛ぶ
+function puffRing(k) {
+  const n = 24 * k | 0;
+  for (let i = 0; i < n; i++) { const a = i / n * Math.PI * 2; spark(D.P.x + Math.cos(a) * D.r, D.P.y + 0.1, D.P.z + Math.sin(a) * D.r, Math.cos(a) * 3 * k, 1.2 * k, Math.sin(a) * 3 * k, 0.45); }
+}
+function flash(a) { const f = $('flash'); f.style.transition = 'none'; f.style.opacity = a; requestAnimationFrame(() => { f.style.transition = 'opacity .35s'; f.style.opacity = 0; }); }
+function updateFx(dt) {
+  for (let j = 0; j < PN; j++) {
+    if (pLife[j] <= 0) continue;
+    pLife[j] -= dt; pVel[j * 3 + 1] -= 8 * dt;
+    for (let k = 0; k < 3; k++) pPos[j * 3 + k] += pVel[j * 3 + k] * dt;
+    if (pPos[j * 3 + 1] < 0.03) { pPos[j * 3 + 1] = 0.03; pVel[j * 3] *= 0.5; pVel[j * 3 + 2] *= 0.5; pVel[j * 3 + 1] = 0; }
+    if (pLife[j] <= 0) pPos[j * 3 + 1] = -100;
+  }
+  pGeo.attributes.position.needsUpdate = true;
+}
+const hV = new THREE.Vector3();
+function hud() {
+  const el = $('dbar'), show = D.state === 'spin';
+  if (show) { hV.set(D.P.x, D.P.y + 1.3, D.P.z).project(camera); el.style.left = (hV.x + 1) / 2 * innerWidth + 'px'; el.style.top = (1 - hV.y) / 2 * innerHeight + 'px'; }
+  el.style.opacity = show ? 1 : 0; $('barFill').style.width = prog() + '%';
+}
+
+// ---------------------------------------------------------------- ループ
+const CAM = new THREE.Vector3(), LOOK = new THREE.Vector3(0, 2.3, -0.3);
+function resize() {
+  const w = Math.max(1, innerWidth), hh = Math.max(1, innerHeight);
+  renderer.setSize(w, hh); camera.aspect = w / hh; camera.updateProjectionMatrix();
+  const k = Math.max(1, 1.7 / camera.aspect); CAM.set(0, 5.4, 7.6).sub(LOOK).multiplyScalar(k).add(LOOK);
+}
+addEventListener('resize', resize); resize();
+function sim(dt) {
+  updateHands(dt); stepDough(dt); updateFx(dt); shake *= Math.exp(-dt * 9);
+  doorOpen += ((ovenOpen || D.state === 'toss' ? 1 : 0) - doorOpen) * Math.min(1, dt * 5); door.rotation.x = doorOpen * Math.PI / 2;
+}
+const G = window.G = { CFG, D, L, R, S, get baked() { return baked; }, prog, tearW, sagOf, newDough, tick: n => { for (let i = 0; i < n; i++) sim(1 / 60); } };
+S.addVectors(L.pos, R.pos).multiplyScalar(0.5); Sprev.copy(S);
+newDough();
+let last = performance.now(), acc = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  acc = Math.min(0.05, acc + (now - last) / 1000); last = now;
+  if (renderer.domElement.width !== Math.round(innerWidth * renderer.getPixelRatio())) resize();
+  while (acc >= 1 / 60 - 1e-4) { acc -= 1 / 60; if (!window.__pause) sim(1 / 60); }
+  camera.position.copy(CAM); if (shake > 0.01) camera.position.add(hV.set((Math.random() - .5) * shake, (Math.random() - .5) * shake, 0));
+  camera.lookAt(LOOK);
+  if (dough.visible) shapeDough();
+  hud(); renderer.render(scene, camera);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
