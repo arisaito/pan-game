@@ -1,0 +1,766 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>32 指でこねる（両手） 3D</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  canvas { display: block; }
+  body { font-family: "Hiragino Maru Gothic ProN", "Hiragino Sans", system-ui, sans-serif; color: #fff3e0; }
+  #help { position: fixed; left: 12px; bottom: 10px; font-size: 12px; line-height: 1.6; background: rgba(0,0,0,.45); padding: 6px 10px; border-radius: 8px; pointer-events: none; white-space: pre; }
+  #count { position: fixed; right: 16px; top: 12px; display: flex; gap: 8px; align-items: flex-end; }
+  #count i { display: block; border-radius: 50% 50% 40% 40%; background: radial-gradient(circle at 40% 30%, #f3c07a, #b8732f 75%); box-shadow: 0 0 0 2px rgba(255,255,255,.12); }
+  #flash { position: fixed; inset: 0; background: #fff6e0; opacity: 0; pointer-events: none; }
+  #note { position: fixed; left: 50%; top: 40%; transform: translate(-50%, -50%); font-size: 14px; color: #ffb38a; display: none; text-align: center; line-height: 1.7; white-space: pre-line; }
+  #setBtn { position: fixed; right: 14px; bottom: 12px; font: 13px inherit; font-family: inherit; color: #fff3e0; background: rgba(40,26,14,.75); border: 1px solid rgba(255,230,200,.3); border-radius: 8px; padding: 6px 14px; cursor: pointer; z-index: 20; }
+  #setBtn:hover { background: rgba(70,46,24,.85); }
+  #setPanel { position: fixed; right: 14px; bottom: 50px; width: 330px; max-height: calc(100vh - 80px); overflow-y: auto; background: rgba(24,16,10,.92); border: 1px solid rgba(255,230,200,.2); border-radius: 10px; padding: 10px 14px; font-size: 12px; display: none; z-index: 20; }
+  #setPanel h3 { margin: 10px 0 4px; font-size: 12px; color: #f4d28a; font-weight: normal; border-bottom: 1px solid rgba(255,230,200,.15); padding-bottom: 2px; }
+  #setPanel label { display: grid; grid-template-columns: 120px 1fr 44px; align-items: center; gap: 6px; margin: 3px 0; }
+  #setPanel label span.v { text-align: right; font-variant-numeric: tabular-nums; color: #ffe2b8; }
+  #setPanel input[type=range] { width: 100%; }
+  #setPanel .row { display: flex; gap: 8px; margin-top: 10px; }
+  #setPanel button { flex: 1; font-family: inherit; font-size: 12px; color: #fff3e0; background: rgba(90,60,30,.7); border: 1px solid rgba(255,230,200,.25); border-radius: 6px; padding: 5px; cursor: pointer; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="count"></div>
+<div id="flash"></div>
+<button id="setBtn">設定</button>
+<div id="setPanel"></div>
+<div id="help">左手：左スティック・LB（親指）・LT（4本の指）
+右手：右スティック・RB（親指）・RT（4本の指）
+X：打ち粉　A：焼く</div>
+<div id="note"></div>
+<script type="module">
+import * as THREE from 'three';
+import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+const $ = id => document.getElementById(id);
+
+// =====================================================================
+// 32：指でこねる（31の感触＋指ごとの操作）
+//   LB/RB＝親指、LT/RT＝4本の指（押した深さだけ曲がる）。「押す」ボタンはない。手は重さで生地に乗る
+//   指を伸ばす　　　　→ 手のひらの付け根で押す（奥へ動かすと押し出す・手前へ戻す時は軽く浮く）
+//   4本の指を曲げる　→ 指先で生地を引っかける。手前へ引くと持ち上がって、指を開くとたたまれる
+//   親指＋4本の指　　→ にぎる（つかむ）。両手でつかんで引きのばすと細長くなる
+//   親指だけ　　　　　→ 親指で生地を押さえる（そこを軸に、もう片方の手で回す）
+//   本物のこね方「付け根で押し出す → 指でたたむ → 回す」を、指の組み合わせで覚えていく
+//   進み具合は表示しない。生地の具合は「手の動き方」でだけ伝わる（feel.txt）
+//   こね始め：べたつく（手が離れにくく、糸を引いてパッと離れる）・重い（生地の中では手が遅い）
+//             押すと凹んだまま戻らない・引っぱるとすぐブツッと切れて、手が勢いあまる
+//   こね上がり：手離れがいい・押すと押し返される（トリガーをゆるめると手が浮く）
+//             引っぱると薄くよく伸びて、離すとゴムのように戻る
+//   打ち粉：べたつきが消える。まきすぎると手が滑る（止まりにくい）
+//   こね上がったと思ったら、自分で焼く。焼き上がりの大きさで結果がわかる
+// =====================================================================
+const CFG = {
+  handScale: 2.3,
+  hover: 2.3, floorY: 0.28,     // 手の高さ：トリガーを離した時／いっぱいに押した時（手のひらの中心）
+  palmR: 0.62, palmFwd: 0.25, palmDown: 0.05, // 手のひら（球）の大きさと位置
+  homeX: 1.6, homeZ: 1.3,       // スティックを離した時の手の位置（左は -homeX）
+  reachX: 2.3, reachFwd: 2.7, reachBack: 1.3, // スティックをいっぱいに倒した時に届く距離（横／奥／手前）
+  leash: 0.9,                   // 狙う位置が手より先へ行ける距離（生地の中で手が遅れる）
+  shoulderX: 3.0, shoulderY: 2.2, shoulderZ: 8.0, // 腕のつけ根（画面の外）
+  follow: 9, followFree: 22, followY: 8,        // 生地の外での手の追いつく速さ（横／高さ）
+  // こね具合 k（0→1）で変わる感触
+  sticky: [1.0, 0.08],          // べたつき
+  visc: [9.0, 1.6],             // 生地の中の重さ（手が遅くなる）
+  elastic: [1.2, 26],           // 押し返し（生地が元の形へ戻る強さ）
+  plast: [2.2, 0.15],           // 凹んだまま残る速さ
+  tension: [0.35, 1.4],         // 丸くまとまろうとする力
+  lump: [0.14, 0.0],            // 表面のでこぼこ
+  tearLen: [0.7, 3.4],          // つかんで引っぱった時、切れるまでの長さ
+  stickLen: [1.3, 0.25],        // べたついた所が、手についてくる長さ
+  pushBack: 0.12,               // 押し返しが手に伝わる強さ（×弾力×押しこんだ深さ）
+  stickHold: 10,                 // べたつきが、手が上がるのを引きとめる強さ
+  stickPull: 6,                 // べたつきが手を引きもどす強さ
+  gripPull: 3.5,                // つかんで引っぱった時の重さ
+  weight: 0.88, pushExtra: 0.2, backLift: 0.5, // 開いた手の重さ／奥へ押し出す時の追加／手前へ戻す時に浮く
+  hookPress: 0.85, gripPress: 0.45, pinPress: 0.78, // 指を曲げた時・にぎった時・親指で押さえた時の手の沈み
+  fingSpeed: 10,                // 指が曲がる・のびる速さ
+  tipR: 0.4, thumbR: 0.45,      // 指先・親指の先で生地にふれる範囲
+  hookLift: 0.7, hookMax: 0.9,  // 引っかけた生地が、手前へ引くほど持ち上がる量／上限
+  foldK: 0.045, restSmooth: 1.5, // たたんだ時のしわが、だんだんならされる速さ
+                  // たたんだ1回で進むこね具合
+  pinSlow: 3,                   // 親指で押さえている時、その手が重くなる
+  trigFeel: 0.7,                // 指（トリガー）の振動の強さ
+  kneadRate: 0.25,              // 押しこみながら動かした時間 → こね具合（1秒あたり）
+  stretchRate: 0.03,
+  rollRate: 0.12, elMax: 1.6, elRound: 0.04,   // 両手でつかんで引きのばすと、その向きに細長くなる：なりやすさ／上限／押しこねで丸に戻る速さ
+  kMax: 1.4,                    // こね具合の上限（1をこえると、こねすぎ：べたつきが戻り、弾力が落ち、ちぎれやすい）            // 引きのばした量 → こね具合
+  flourAdd: 0.45, flourMax: 1.6, flourUse: 0.04, // 打ち粉の量
+  slipFrom: 0.8,                // 打ち粉がこれ以上で、手が滑りはじめる
+  // 生地
+  R: 1.55, H: 0.8, flatR: 1.45, flatH: 0.4,  // こね上がりの大きさ／こね始めの広がり（倍）・高さ（倍）
+  SEGW: 48, SEGH: 30,
+  smooth: 0.35, damp: 7,
+  BW: 6.6, BD: 4.0, ovenGap: 2.2, ovenW: 2.8,
+  deadzone: 0.12,
+};
+const lerpK = (pair, k) => pair[0] + (pair[1] - pair[0]) * k;
+
+// ---------------------------------------------------------------- three.js
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(2, devicePixelRatio));
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene(); scene.background = new THREE.Color('#000000');
+const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 200);
+scene.add(new THREE.HemisphereLight('#fff4e0', '#3a2a1c', 1.0));
+const sun = new THREE.DirectionalLight('#fff1dc', 1.7);
+sun.position.set(-4, 16, 6); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -10, right: 10, top: 10, bottom: -10, near: 1, far: 40 });
+scene.add(sun);
+function woodTexture(w, h, base, seed0) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const b = c.getContext('2d');
+  b.fillStyle = base; b.fillRect(0, 0, w, h);
+  let seed = seed0; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 80; i++) {
+    const y0 = rnd() * h, amp = 2 + rnd() * 8, freq = 0.003 + rnd() * 0.008, ph = rnd() * 6;
+    b.strokeStyle = `rgba(${110 + rnd() * 40 | 0},${65 + rnd() * 30 | 0},25,${0.06 + rnd() * 0.14})`;
+    b.lineWidth = 1 + rnd() * 3; b.beginPath();
+    for (let x = 0; x <= w; x += 8) { const y = y0 + Math.sin(x * freq + ph) * amp; x ? b.lineTo(x, y) : b.moveTo(x, y); }
+    b.stroke();
+  }
+  for (let i = 0; i < 2000; i++) { b.fillStyle = `rgba(255,252,240,${rnd() * 0.22})`; b.beginPath(); b.arc(rnd() * w, rnd() * h, rnd() * 2.2, 0, 7); b.fill(); }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t;
+}
+{
+  const top = new THREE.MeshStandardMaterial({ map: woodTexture(1600, 1000, '#d9ab72', 7), roughness: 0.75 });
+  const side = new THREE.MeshStandardMaterial({ color: '#b98650', roughness: 0.8 });
+  const m = new THREE.Mesh(new THREE.BoxGeometry(CFG.BW * 2, 0.5, CFG.BD * 2), [side, side, top, side, side, side]);
+  m.position.y = -0.25; m.receiveShadow = true; scene.add(m);
+}
+// 打ち粉（台の上の白い粉）
+const flourTex = (() => { const c = document.createElement('canvas'); c.width = c.height = 256; const b = c.getContext('2d'); for (let i = 0; i < 1400; i++) { const r = Math.random() * 120, a = Math.random() * 7; b.fillStyle = `rgba(255,255,255,${0.25 + Math.random() * 0.5})`; b.fillRect(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, 2, 2); } const t = new THREE.CanvasTexture(c); return t; })();
+const flourMat = new THREE.MeshBasicMaterial({ map: flourTex, transparent: true, opacity: 0, depthWrite: false });
+const flourDisc = new THREE.Mesh(new THREE.PlaneGeometry(6, 6), flourMat); flourDisc.rotation.x = -Math.PI / 2; flourDisc.position.y = 0.01; scene.add(flourDisc);
+
+// ---------------------------------------------------------------- 生地（頂点ごとに、元の形へ戻るばね＋凹みが残る）
+const DOUGH0 = new THREE.Color('#c9bda2'), DOUGH1 = new THREE.Color('#fff1d8'), FLOURC = new THREE.Color('#ffffff'), OVERC = new THREE.Color('#d8cdb8');
+const doughMat = new THREE.MeshStandardMaterial({ color: '#cdb487', roughness: 0.95 });
+let HW, geo, N, X, Vv, REST, BASE, NB, NBO, stuck, owner, dough, KV;
+function buildDough() {
+  let g = new THREE.SphereGeometry(1, CFG.SEGW, CFG.SEGH); g.deleteAttribute('uv'); g.deleteAttribute('normal'); g = mergeVertices(g);
+  const p = g.attributes.position; N = p.count;
+  X = new Float32Array(N * 3); Vv = new Float32Array(N * 3); REST = new Float32Array(N * 3); BASE = new Float32Array(N * 3);
+  UNIT = new Float32Array(p.array); KV = new Float32Array(N);
+  makeBase();
+  // つながり
+  const idx = g.index.array, sets = Array.from({ length: N }, () => new Set());
+  for (let t = 0; t < idx.length; t += 3) { const a = idx[t], b = idx[t + 1], c = idx[t + 2]; sets[a].add(b).add(c); sets[b].add(a).add(c); sets[c].add(a).add(b); }
+  NBO = new Uint32Array(N + 1); let tot = 0; for (let i = 0; i < N; i++) { NBO[i] = tot; tot += sets[i].size; } NBO[N] = tot;
+  NB = new Uint32Array(tot); for (let i = 0; i < N; i++) { let j = NBO[i]; for (const n of sets[i]) NB[j++] = n; }
+  geo = g; geo.attributes.position.setUsage(THREE.DynamicDrawUsage);
+  dough = new THREE.Mesh(geo, doughMat); dough.castShadow = true; dough.receiveShadow = true; scene.add(dough);
+  stuck = new Int8Array(N); owner = new Int8Array(N); HW = new Float32Array(N);
+}
+let UNIT, OUTN, LUMPN;
+function makeBase() { // 生地の大きさ（設定で変えられる）
+  if (OUTN) shapeTarget(Math.min(1, S.k), Math.max(0, S.k - 1) / (CFG.kMax - 1));
+}
+buildDough();
+let stAt, stLen, stOff; // くっついた頂点の、手からの位置
+const S = { k: 0, flour: 0, state: 'knead', t: 0, pairD: 0, Q: [0, 0] };
+// 生地がまとまろうとする形：こね始めは平たくべちゃっと、ふちもいびつ。こねるほど高く丸く、なめらかになる。こねすぎると、またゆるんでだれる
+function shapeTarget(k, over) {
+  const f = k * (1 - 0.75 * over), Rk = CFG.R * (CFG.flatR + (1 - CFG.flatR) * f), Hk = CFG.H * (CFG.flatH + (1 - CFG.flatH) * f);
+  const amp = (1 - f) * 0.2 + over * 0.1, lamp = (1 - f) * 0.16 + over * 0.06;
+  // 細長さ：転がした向きと直角に伸び、その分細く低くなる（フランスパン）
+  const { e, px, pz } = elong(), La = 1 + 1.2 * e, Lc = 1 / (1 + 0.55 * e), Hc = 1 / (1 + 0.35 * e);
+  for (let i = 0; i < N; i++) {
+    const i3 = i * 3, ux = UNIT[i3], uy = UNIT[i3 + 1], uz = UNIT[i3 + 2], s = 1 + amp * OUTN[i] + lamp * LUMPN[i];
+    let x = ux * Rk * s, z = uz * Rk * s;
+    const al = (x * px + z * pz) * La, ac = (-x * pz + z * px) * Lc;
+    BASE[i3] = al * px - ac * pz; BASE[i3 + 1] = Math.max(0.02, (Hk + uy * Hk * (1 + lamp * LUMPN[i])) * Hc); BASE[i3 + 2] = al * pz + ac * px;
+  }
+}
+function elong() { // S.Q = 細長さ×(cos2θ, sin2θ)。θ＝引きのばした向き
+  const e = Math.hypot(S.Q[0], S.Q[1]), th = Math.atan2(S.Q[1], S.Q[0]) / 2;
+  return { e, px: Math.cos(th), pz: Math.sin(th) };
+}
+function resetDough() {
+  if (!OUTN) { OUTN = new Float32Array(N); LUMPN = new Float32Array(N); }
+  S.Q = [0, 0];
+  const ph = [0, 0, 1, 2, 3, 4].map(() => Math.random() * 7), lumps = []; for (let i = 0; i < 10; i++) lumps.push([Math.random() * 2 - 1, Math.random() * 2 - 1, Math.random() * 2 - 1, Math.random() < .5 ? 1 : -0.7]);
+  for (let i = 0; i < N; i++) {
+    const ux = UNIT[i * 3], uy = UNIT[i * 3 + 1], uz = UNIT[i * 3 + 2], a = Math.atan2(uz, ux);
+    OUTN[i] = (Math.sin(2 * a + ph[2]) * 0.5 + Math.sin(3 * a + ph[3]) * 0.35 + Math.sin(5 * a + ph[4]) * 0.2) ; // ふちのいびつさ
+    let b = 0; for (const l of lumps) b += Math.exp(-((ux - l[0]) ** 2 + (uy - l[1]) ** 2 + (uz - l[2]) ** 2) * 5) * l[3]; LUMPN[i] = b; // 表面のでこぼこ
+  }
+  shapeTarget(0, 0);
+  for (let i = 0; i < N * 3; i++) REST[i] = X[i] = BASE[i];
+  Vv.fill(0); KV.fill(0); stuck.fill(0); stOff = new Float32Array(N * 3); stAt = new Float32Array(N * 3); stLen = new Float32Array(N);
+  Object.assign(S, { k: 0, flour: 0, state: 'knead', t: 0, pairD: 0, Q: [0, 0] }); if (typeof hands !== 'undefined') for (const h of hands) { h.grip = false; h.gripN = 0; h.hookN = 0; h.pinN = 0; }
+  dough.position.set(0, 0, 0); dough.visible = true; dough.scale.setScalar(1);
+  if (typeof bread !== 'undefined' && bread) { scene.remove(bread); bread = null; }
+}
+
+// ---------------------------------------------------------------- 手
+const FINGER_BONES = []; for (let f = 1; f <= 5; f++) for (let k = 1; k <= 3; k++) FINGER_BONES.push(f + '-' + k);
+const handMat = new THREE.MeshStandardMaterial({ color: '#f4f4f0', roughness: 0.6 });
+const sleeveMat = new THREE.MeshStandardMaterial({ color: '#5d7488', roughness: 0.9 });
+const armGeoSkin = new THREE.CylinderGeometry(0.3, 0.26, 1, 12, 1, true), armGeoSleeve = new THREE.CylinderGeometry(0.5, 0.4, 1, 12, 1);
+const UP = new THREE.Vector3(0, 1, 0), aV = new THREE.Vector3(), wV = new THREE.Vector3(), cV = new THREE.Vector3();
+function span(m, a, b) { m.position.copy(a).add(b).multiplyScalar(0.5); m.scale.set(1, a.distanceTo(b), 1); m.quaternion.setFromUnitVectors(UP, aV.copy(b).sub(a).normalize()); }
+function makeHand(side, idx) { // side：-1＝左手、1＝右手
+  const h = { side, idx, pos: new THREE.Vector3(side * CFG.homeX, CFG.hover, CFG.homeZ), v: new THREE.Vector3(), T: new THREE.Vector3(side * CFG.homeX, CFG.hover, CFG.homeZ), bend: 0, tilt: 0, roll: 0, root: new THREE.Group(), rig: null,
+    contact: 0, depth: 0, press: 0, grip: false, gripN: 0, gripAt: new THREE.Vector3(), blockGrip: false,
+    thumb: 0, fing: 0, mode: 'open', hookN: 0, hookAt: new THREE.Vector3(), pinN: 0, trigT: 0, tip: new THREE.Vector3(), thb: new THREE.Vector3(), ends: null, flyT: 0, flyV: new THREE.Vector3(), hadStick: false, lastStretch: 0, _d: 0, _c: 0, _w: 0, _st: 0, _ms: 0, P: new THREE.Vector3() };
+  h.root.rotation.order = 'YXZ'; scene.add(h.root);
+  const orient = new THREE.Group(); h.root.add(orient);
+  orient.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(new THREE.Vector3(-1, 0, 0), new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, -1, 0)));
+  h.mirror = new THREE.Group(); orient.add(h.mirror);
+  // 腕：手首（肌）と袖の2本の筒だけ（軽い）
+  h.skin = new THREE.Mesh(armGeoSkin, handMat); h.sleeve = new THREE.Mesh(armGeoSleeve, sleeveMat);
+  for (const m of [h.skin, h.sleeve]) { m.castShadow = true; scene.add(m); }
+  h.shoulder = new THREE.Vector3(side * CFG.shoulderX, CFG.shoulderY, CFG.shoulderZ);
+  return h;
+}
+const L = makeHand(-1, 0), R = makeHand(1, 1), hands = [L, R];
+function attachRig(h, obj) {
+  obj.updateMatrixWorld(true);
+  const bone = n => obj.getObjectByName(n), wp = n => bone(n).getWorldPosition(new THREE.Vector3());
+  const nextOf = n => n.endsWith('-3') ? n + '_end' : n.slice(0, 2) + (+n[2] + 1);
+  const skinned = []; obj.traverse(o => { if (o.isSkinnedMesh) skinned.push(o); });
+  for (const m of skinned) {
+    const g = m.geometry.clone(); g.deleteAttribute('skinIndex'); g.deleteAttribute('skinWeight');
+    const mesh = new THREE.Mesh(g, handMat); mesh.castShadow = true; mesh.applyMatrix4(m.matrixWorld);
+    const c = new THREE.Box3().setFromObject(mesh).getCenter(new THREE.Vector3());
+    let best = 'Body', bd = Infinity;
+    for (const n of FINGER_BONES) {
+      const a = wp(n), ab = wp(nextOf(n)).sub(a), t = THREE.MathUtils.clamp(c.clone().sub(a).dot(ab) / ab.lengthSq(), 0, 1);
+      const d = c.distanceTo(a.addScaledVector(ab, t)); if (d < bd) { bd = d; best = n; }
+    }
+    if (m.name === 'Cube') best = 'Body';
+    if (m.name === 'Cube001') best = '1-1';
+    obj.add(mesh); bone(best).attach(mesh); m.parent.remove(m);
+  }
+  obj.updateMatrixWorld(true);
+  const palmN = new THREE.Vector3(0, 0, 1);
+  const toward = wp('3-1').sub(wp('1-2')).normalize().add(palmN.clone().multiplyScalar(0.6)).normalize();
+  h.ends = { t: bone('1-3_end'), f: ['2-3_end', '3-3_end', '4-3_end', '5-3_end'].map(bone) };
+  h.rig = {};
+  for (const n of FINGER_BONES) {
+    const b = bone(n), dir = wp(nextOf(n)).sub(wp(n)).normalize();
+    const axisL = new THREE.Vector3().crossVectors(dir, n[0] === '1' ? toward : palmN).normalize().applyQuaternion(b.getWorldQuaternion(new THREE.Quaternion()).invert());
+    h.rig[n] = { b, rest: b.quaternion.clone(), axisL };
+  }
+  const s = CFG.handScale / 850;
+  h.mirror.scale.set(h.side > 0 ? -s : s, s, s); // 元は左手。右手は左右反転
+  h.mirror.position.set(0, -290 * s, -20 * s);
+  h.mirror.add(obj);
+}
+for (const h of hands) new FBXLoader().load('../assets/rigged-hand.fbx', o => attachRig(h, o), undefined, e => {
+  $('note').style.display = 'block';
+  $('note').textContent = '手のモデルを読み込めませんでした。\nローカルサーバーで開いてください（例：pan-game フォルダで python3 -m http.server）'; console.error(e);
+});
+const qT = new THREE.Quaternion();
+function poseHand(h) {
+  const heel = h.mode === 'open' ? 0.22 * Math.min(1, h.press * 1.3) : 0; // 付け根で押す時は、指先が浮く
+  h.root.position.copy(h.pos); h.root.rotation.set(h.tilt + heel, h.side * -0.15, h.roll); h.root.updateMatrixWorld();
+  if (h.rig) for (const n in h.rig) {
+    const r = h.rig[n], isT = n[0] === '1', f = isT ? h.thumb : h.fing;
+    const a = isT ? f * 0.45 - (1 - f) * 0.12 : f * (n.endsWith('-1') ? 1.1 : 1.0) - (1 - f) * 0.25 * (n.endsWith('-1') ? 1 : 0.3);
+    r.b.quaternion.copy(r.rest).multiply(qT.setFromAxisAngle(r.axisL, a));
+  }
+  // 腕：手首 → 少し先で袖 → 肩（画面の外）
+  h.root.localToWorld(wV.set(0, 0, 0.5)); cV.copy(wV).lerp(h.shoulder, 0.12);
+  span(h.skin, wV, cV); span(h.sleeve, cV, h.shoulder);
+  // 指先・親指の先（生地にふれる所）
+  if (h.ends) {
+    h.root.updateMatrixWorld(true);
+    h.tip.set(0, 0, 0); for (const b of h.ends.f) h.tip.add(b.getWorldPosition(wV)); h.tip.multiplyScalar(0.25);
+  } else h.tip.set(h.pos.x, h.pos.y - 0.15 - h.fing * 0.4, h.pos.z - 1.4 + h.fing * 0.7);
+  h.thb.set(h.pos.x - h.side * 0.72, h.pos.y - 0.3 - h.thumb * 0.1, h.pos.z - 0.55); // 親指で押さえる所（手の内側）
+}
+
+// ---------------------------------------------------------------- 入力
+const keys = {};
+addEventListener('keydown', e => { keys[e.code] = true; if (e.code === 'KeyR') resetDough(); if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault(); });
+addEventListener('keyup', e => { keys[e.code] = false; });
+const stickRead = (x, y) => { const m = Math.hypot(x, y); if (m < CFG.deadzone) return [0, 0]; const k = Math.min(1, (m - CFG.deadzone) / (1 - CFG.deadzone)) / m; return [x * k, y * k]; };
+let curPad = null; const prevB = {};
+function readInput() {
+  let pad = null; for (const p of (navigator.getGamepads ? navigator.getGamepads() : [])) if (p && p.connected) { pad = p; break; }
+  curPad = pad;
+  const inp = { h: [{ x: 0, z: 0, thumb: 0, fing: 0 }, { x: 0, z: 0, thumb: 0, fing: 0 }], flour: false, bake: false, reset: false };
+  const edge = (name, on) => { const r = on && !prevB[name]; prevB[name] = on; return r; };
+  let fl = false, bk = false, rs = false;
+  const [hl, hr] = inp.h;
+  if (pad) {
+    const b = i => pad.buttons[i] ? pad.buttons[i].value : 0;
+    [hl.x, hl.z] = stickRead(pad.axes[0] || 0, pad.axes[1] || 0);
+    [hr.x, hr.z] = stickRead(pad.axes[2] || 0, pad.axes[3] || 0);
+    hl.thumb = b(4); hl.fing = b(6); // 左手：LB 親指・LT 4本の指
+    hr.thumb = b(5); hr.fing = b(7); // 右手：RB 親指・RT 4本の指
+    fl = b(2) > 0.5; bk = b(0) > 0.5; rs = b(9) > 0.5;
+  }
+  // キーボード：左手 WASD・Q（4本の指）・E（親指）／右手 矢印・P（4本の指）・O（親指）／F 粉・Enter 焼く
+  const k = c => keys[c] ? 1 : 0;
+  hl.x += k('KeyD') - k('KeyA'); hl.z += k('KeyS') - k('KeyW');
+  hr.x += k('ArrowRight') - k('ArrowLeft'); hr.z += k('ArrowDown') - k('ArrowUp');
+  if (keys.KeyQ) hl.fing = 1; if (keys.KeyE) hl.thumb = 1; if (keys.KeyP) hr.fing = 1; if (keys.KeyO) hr.thumb = 1;
+  inp.flour = edge('fl', fl || !!keys.KeyF); inp.bake = edge('bk', bk || !!keys.Enter); inp.reset = edge('rs', rs);
+  if (window.__inp) Object.assign(inp, window.__inp);
+  return inp;
+}
+// 指の感触：トリガーの中の振動（対応していないパッドでは鳴らない）
+function trig(h, mag, ms) {
+  const act = curPad && curPad.vibrationActuator; if (!act || !act.playEffect || h.trigT > 0) return; h.trigT = ms / 1000 * 0.8;
+  const m = Math.min(1, mag * CFG.trigFeel);
+  act.playEffect('trigger-rumble', { duration: ms, leftTrigger: h.idx === 0 ? m : 0, rightTrigger: h.idx === 1 ? m : 0, strongMagnitude: 0, weakMagnitude: 0 }).catch(() => {});
+}
+function rumble(strong, weak, ms) {
+  const act = curPad && curPad.vibrationActuator;
+  if (act && act.playEffect) act.playEffect('dual-rumble', { duration: ms, strongMagnitude: Math.min(1, strong), weakMagnitude: Math.min(1, weak) }).catch(() => {});
+}
+
+// ---------------------------------------------------------------- こねる
+const tmp = new THREE.Vector3();
+let centX = 0, centZ = 0;
+function attach(h, i, type) {
+  const i3 = i * 3; stuck[i] = type; owner[i] = h.idx;
+  stOff[i3] = X[i3] - h.pos.x; stOff[i3 + 1] = X[i3 + 1] - h.pos.y; stOff[i3 + 2] = X[i3 + 2] - h.pos.z;
+  stAt[i3] = h.pos.x; stAt[i3 + 1] = h.pos.y; stAt[i3 + 2] = h.pos.z; stLen[i] = 0.25 + Math.random() * 0.8;
+}
+function step(dt) {
+  const inp = readInput();
+  if (inp.reset) resetDough();
+  const k = Math.min(1, S.k), over = Math.max(0, S.k - 1) / (CFG.kMax - 1), fl = Math.min(1, S.flour);
+  const sticky = (lerpK(CFG.sticky, k) + over * 0.6) * (1 - fl * 0.95);
+  const visc = lerpK(CFG.visc, k) * (1 - fl * 0.4), elastic = lerpK(CFG.elastic, k) * (1 - over * 0.6), plast = lerpK(CFG.plast, k), tension = lerpK(CFG.tension, k) * (1 - over * 0.5);
+  const slip = THREE.MathUtils.clamp((S.flour - CFG.slipFrom) / (CFG.flourMax - CFG.slipFrom), 0, 1);
+  if (inp.flour && S.state === 'knead') { S.flour = Math.min(CFG.flourMax, S.flour + CFG.flourAdd); sprinkle(); }
+  if (inp.bake && S.state === 'knead' && !L.grip && !R.grip) startBake();
+
+  // くっついた所が、それぞれの手を引き戻す
+  const pull = [[0, 0, 0, 0], [0, 0, 0, 0]];
+  for (let i = 0; i < N; i++) if (stuck[i] && stuck[i] !== 4) { const q = pull[owner[i]]; q[0] += REST[i * 3] - X[i * 3]; q[1] += REST[i * 3 + 1] - X[i * 3 + 1]; q[2] += REST[i * 3 + 2] - X[i * 3 + 2]; q[3]++; }
+  for (const h of hands) {
+    const hi = inp.h[h.idx];
+    // 指：押した深さだけ曲がる
+    h.thumb += (hi.thumb - h.thumb) * Math.min(1, dt * CFG.fingSpeed); h.fing += (hi.fing - h.fing) * Math.min(1, dt * CFG.fingSpeed);
+    const prevMode = h.mode;
+    h.mode = h.thumb > 0.5 && h.fing > 0.7 ? 'grip' : h.fing >= 0.5 ? 'hook' : h.thumb >= 0.5 ? 'pin' : 'open';
+    if (prevMode === 'hook' && h.mode !== 'hook') releaseHook(h);
+    if (prevMode === 'pin' && h.mode !== 'pin') releasePin(h);
+    h.trigT -= dt;
+    // --- 手：狙う位置（スティック・トリガー）へ向かう。生地の感触で、狙いどおりには動かない
+    // スティックの倒し具合 ＝ 手の位置（離すと初期位置へ戻る）
+    h.T.x = h.side * CFG.homeX + hi.x * CFG.reachX; h.T.z = CFG.homeZ + hi.z * (hi.z < 0 ? CFG.reachFwd : CFG.reachBack);
+    const free = h.contact < 0.03; // 生地に触っていない時は、すばやく動く（触った時の重さが際立つ）
+    const lx = h.T.x - h.pos.x, lz = h.T.z - h.pos.z, ll = Math.hypot(lx, lz);
+    if (!free && ll > CFG.leash) { h.T.x = h.pos.x + lx / ll * CFG.leash; h.T.z = h.pos.z + lz / ll * CFG.leash; }
+    h.T.x = THREE.MathUtils.clamp(h.T.x, -CFG.BW + 0.8, CFG.BW - 0.8); h.T.z = THREE.MathUtils.clamp(h.T.z, -CFG.BD + 0.8, CFG.BD - 0.3);
+    // 手の沈み：押すボタンはない。指の形で決まる。開いた手は重さで乗り、奥へ押し出すと深く、手前へ戻すと浮く
+    const fwd = THREE.MathUtils.clamp((h.pos.z - h.T.z) / 0.8, 0, 1), back = THREE.MathUtils.clamp((h.T.z - h.pos.z) / 0.8, 0, 1);
+    const pr = h.mode === 'open' ? CFG.weight + CFG.pushExtra * fwd - CFG.backLift * back : h.mode === 'hook' ? CFG.hookPress : h.mode === 'grip' ? CFG.gripPress : CFG.pinPress;
+    h.press += (THREE.MathUtils.clamp(pr, 0, 1) - h.press) * Math.min(1, dt * 10);
+    h.T.y = CFG.hover - h.press * (CFG.hover - CFG.floorY);
+    const inD = h.contact; // 生地の中にいる量（前のフレーム）
+    const slow = 1 / (1 + visc * Math.min(1, inD * 2)) / (h.pinN ? 1 + CFG.pinSlow : 1);
+    // 横：生地の中では遅い。打ち粉が多いと、止まりにくい（滑る）
+    const fw = free ? CFG.followFree : CFG.follow;
+    const want = tmp.set((h.T.x - h.pos.x) * fw * slow, 0, (h.T.z - h.pos.z) * fw * slow);
+    const grip = inD > 0.05 ? 1 - slip * 0.93 : 1;
+    h.v.x += (want.x - h.v.x) * Math.min(1, grip * dt * 30); h.v.z += (want.z - h.v.z) * Math.min(1, grip * dt * 30);
+    // 高さ：押しこむ力と、生地の押し返し（弾力）が釣り合う所まで沈む。生地の中では少し重い
+    const slowY = 1 / (1 + visc * inD * 0.25);
+    let vy = ((h.T.y - h.pos.y) * CFG.followY + h.depth * elastic * CFG.pushBack * CFG.followY) * slowY;
+    const [px, py, pz, pn] = pull[h.idx];
+    if (pn && !h.grip && !h.hookN && vy > 0) vy /= 1 + sticky * Math.min(1, pn / 40) * CFG.stickHold; // べたっと手が離れない
+    if (pn) {
+      const kp = (h.grip || h.hookN ? CFG.gripPull * (0.3 + elastic / 26) * (h.grip ? 1 : 0.7) : CFG.stickPull * sticky) / pn;
+      h.v.x += px * kp * dt * 8; h.v.z += pz * kp * dt * 8; vy += py * kp * 1.2;
+    }
+    h.pos.x += h.v.x * dt; h.pos.z += h.v.z * dt; h.pos.y += vy * dt;
+    h.pos.y = Math.max(CFG.floorY, h.pos.y);
+    if (h.flyT > 0) { h.flyT -= dt; h.pos.addScaledVector(h.flyV, dt); h.flyV.multiplyScalar(Math.exp(-dt * 6)); } // 切れた時、勢いあまる
+    // つかむ
+    if (h.mode !== 'grip' && h.mode !== 'hook') h.blockGrip = false; // 切れた後は、一度指を開くまでつかめない
+    const wantGrip = h.mode === 'grip' && S.state === 'knead' && !h.blockGrip;
+    if (h.mode === 'grip' && prevMode === 'hook') releaseHook(h);
+    if (wantGrip && !h.grip) { h.grip = true; h.gripN = 0; h.gripAt.copy(h.pos); }
+    if (!wantGrip && h.grip) { h.grip = false; releaseHand(h, h.gripN > 6 && S.k > 0.5 ? 'snap' : 'soft'); }
+    h.P.set(h.pos.x, h.pos.y - CFG.palmDown, h.pos.z - CFG.palmFwd + (h.mode === 'open' ? 0.2 : 0)); // 開いた手は付け根寄り
+    poseHand(h);
+    h._d = 0; h._c = 0; h._w = 0; h._st = 0;
+  }
+  // 両手でつかんでいる時：手と手の間がのびた分が「引っぱり」
+  const both = L.grip && R.grip && L.gripN && R.gripN;
+  if (both && !S.pairD) S.pairD = L.pos.distanceTo(R.pos); if (!both) { S.pairD = 0; S.pairSt = 0; }
+  // 両手で引きのばす → のばした向きに細長くなる（のばした分だけ）
+  if (both && S.state === 'knead') {
+    const dx = R.pos.x - L.pos.x, dz = R.pos.z - L.pos.z, st = Math.max(0, Math.hypot(dx, dz) - S.pairD);
+    const d = st - (S.pairSt || 0);
+    if (d > 0 && st > 0.15) {
+      const a2 = 2 * Math.atan2(dz, dx), g = d * CFG.rollRate;
+      S.Q[0] += Math.cos(a2) * g; S.Q[1] += Math.sin(a2) * g;
+      const m = Math.hypot(S.Q[0], S.Q[1]); if (m > CFG.elMax) { S.Q[0] *= CFG.elMax / m; S.Q[1] *= CFG.elMax / m; }
+    }
+    S.pairSt = st;
+  }
+
+  if (S.state !== 'knead') return;
+  // --- 生地の頂点
+  const r = CFG.palmR, r2 = r * r;
+  centX = 0; centZ = 0; for (let i = 0; i < N; i++) { centX += X[i * 3]; centZ += X[i * 3 + 2]; } centX /= N; centZ /= N;
+  const stickL = lerpK(CFG.stickLen, k), tearL = lerpK(CFG.tearLen, k) * (1 - over * 0.6);
+  for (let i = 0; i < N; i++) {
+    const i3 = i * 3;
+    if (stuck[i]) {
+      // くっついている：その手についていく
+      const h = hands[owner[i]];
+      if (stuck[i] === 4) { X[i3] += (stOff[i3] - X[i3]) * 0.5; X[i3 + 1] += (stOff[i3 + 1] - X[i3 + 1]) * 0.5; X[i3 + 2] += (stOff[i3 + 2] - X[i3 + 2]) * 0.5; Vv[i3] = Vv[i3 + 1] = Vv[i3 + 2] = 0; continue; } // 親指で押さえている
+      if (stuck[i] === 3) stOff[i3 + 1] = Math.min(stLen[i], stOff[i3 + 1] + Math.max(0, h.v.z) * dt * CFG.hookLift); // 引っかけた所：手前へ引くほど持ち上がる
+      const tx = h.pos.x + stOff[i3], ty = h.pos.y + stOff[i3 + 1], tz = h.pos.z + stOff[i3 + 2];
+      const fw = stuck[i] === 3 ? 0.5 * HW[i] : 0.6;
+      X[i3] += (tx - X[i3]) * fw; X[i3 + 1] += (ty - X[i3 + 1]) * fw; X[i3 + 2] += (tz - X[i3 + 2]) * fw;
+      Vv[i3] = Vv[i3 + 1] = Vv[i3 + 2] = 0;
+      h._st++;
+      if (stuck[i] === 1 && (Math.hypot(h.pos.x - stAt[i3], h.pos.y - stAt[i3 + 1], h.pos.z - stAt[i3 + 2]) > stickL * stLen[i] || (h.T.y > h.pos.y + 0.03 && Math.random() < dt * 2.5))) stuck[i] = 0; // べたつき：のびきる・引っぱり続けると、はがれる
+      continue;
+    }
+    // ばね（元の形へ）
+    const fx = (REST[i3] - X[i3]) * elastic, fy = (REST[i3 + 1] - X[i3 + 1]) * elastic, fz = (REST[i3 + 2] - X[i3 + 2]) * elastic;
+    Vv[i3] += (fx - Vv[i3] * CFG.damp) * dt; Vv[i3 + 1] += (fy - Vv[i3 + 1] * CFG.damp) * dt; Vv[i3 + 2] += (fz - Vv[i3 + 2] * CFG.damp) * dt;
+    X[i3] += Vv[i3] * dt; X[i3 + 1] += Vv[i3 + 1] * dt; X[i3 + 2] += Vv[i3 + 2] * dt;
+    // 手のひらに押される
+    for (const h of hands) {
+      const P = h.P;
+      const dx = X[i3] - P.x, dy = X[i3 + 1] - P.y, dz = X[i3 + 2] - P.z, d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 >= r2) continue;
+      const d = Math.sqrt(d2) || 1e-4, push = r - d, nx = dx / d, ny = dy / d, nz = dz / d;
+      X[i3] += nx * push; X[i3 + 1] += ny * push; X[i3 + 2] += nz * push;
+      X[i3] += h.v.x * dt * 0.3; X[i3 + 2] += h.v.z * dt * 0.3; // 手の下で横に動くと、生地を引きずる（こねる）
+      const restD = Math.hypot(REST[i3] - P.x, REST[i3 + 1] - P.y, REST[i3 + 2] - P.z);
+      h._d = Math.max(h._d, r - restD); h._c++; h._w += push * Math.hypot(h.v.x, h.v.z);
+      if (h.press > 0.15) KV[i] += dt * (0.3 + Math.hypot(h.v.x, h.v.z)); // どこをこねたか（偏りが焼き上がりの形に出る）
+      // くっつく
+      if (h.grip) { attach(h, i, 2); h.gripN++; break; }
+      if (h.mode !== 'open') continue; // 指を曲げている時は、手のひらにはくっつかない
+      else if (sticky > 0.05 && h.press > 0.15 && ny < -0.2 && Math.random() < sticky * 0.5) { attach(h, i, 1); break; }
+    }
+    // 指先で引っかける・親指で押さえる
+    if (!stuck[i]) for (const h of hands) {
+      if (h.mode === 'hook' && !h.blockGrip && h.hookN < 140) {
+        const dx = X[i3] - h.tip.x, dy = X[i3 + 1] - h.tip.y, dz = X[i3 + 2] - h.tip.z;
+        const RR = CFG.tipR * 1.8, d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < RR * RR) { // 指先に近いほど強くついてくる（遠い所はゆるく引かれる）
+          if (!h.hookN) { h.hookAt.copy(h.pos); trig(h, 0.7, 70); }
+          attach(h, i, 3); HW[i] = THREE.MathUtils.clamp(1.4 * (1 - Math.sqrt(d2) / RR), 0.12, 1); stOff[i3 + 1] = X[i3 + 1] - h.pos.y; stLen[i] = stOff[i3 + 1] + CFG.hookMax * (0.6 + Math.random() * 0.4); h.hookN++; break;
+        }
+      } else if (h.mode === 'pin') {
+        const dx = X[i3] - h.thb.x, dy = X[i3 + 1] - h.thb.y, dz = X[i3 + 2] - h.thb.z;
+        if (dx * dx + dy * dy + dz * dz < CFG.thumbR * CFG.thumbR) {
+          stuck[i] = 4; owner[i] = h.idx; stOff[i3] = X[i3]; stOff[i3 + 1] = Math.max(0.02, X[i3 + 1] - 0.08); stOff[i3 + 2] = X[i3 + 2];
+          if (!h.pinN) rumble(0.1, 0.25, 40); h.pinN++; break;
+        }
+      }
+    }
+    if (X[i3 + 1] < 0.02) { X[i3 + 1] = 0.02; Vv[i3 + 1] = 0; const fr = 1 - Math.min(1, dt * 12 * (1 - Math.min(1, S.flour) * 0.6)); Vv[i3] *= fr; Vv[i3 + 2] *= fr; }
+  }
+  let work = 0;
+  for (const h of hands) {
+    // つかんで引っぱり過ぎた → 切れる（こねが足りないと短い）。両手なら、手と手の間がのびた分
+    let st = h.grip && h.gripN ? (S.pairD ? Math.max(0, L.pos.distanceTo(R.pos) - S.pairD) : h.pos.distanceTo(h.gripAt)) : 0;
+    if (h.grip && st > tearL) tearOff(h);
+    if (h.hookN && h.pos.distanceTo(h.hookAt) > tearL * 1.2) tearOff(h); // 引っかけたまま引きすぎ → ちぎれる
+    if (h.hookN) trig(h, 0.15 + Math.min(1, h.hookN / 90) * 0.4 * Math.min(1, Math.hypot(h.v.x, h.v.z) / 2), 120); // 指に重さ
+    else if (h.grip && st > 0.3) S.k = Math.min(CFG.kMax, S.k + Math.max(0, st - h.lastStretch) * CFG.stretchRate);
+    h.lastStretch = h.grip ? st : 0;
+    // べたつき：全部はがれた瞬間に、手がパッと離れる
+    if (!h.grip && h.hadStick && h._st === 0) rumble(0.15 + sticky * 0.3, 0.3, 50);
+    h.hadStick = h._st > 0 && !h.grip;
+    h.depth = h._d; h.contact = Math.min(1.5, h._c / 60); work += h._w;
+    // こねた量（押しこみながら動かす）。粉が多すぎると進みにくい
+    const hs = Math.hypot(h.v.x, h.v.z);
+    // 押しこんでこね続けると、少しずつ丸に戻る
+    if (h.contact > 0.15 && h.press > 0.15 && hs > 0.6) { const f = 1 - CFG.elRound * dt * Math.min(1, hs / 3); S.Q[0] *= f; S.Q[1] *= f; }
+    // こね具合：付け根で奥へ押し出すと一番進む。横にこするだけ・指で引きずるだけでは少ししか進まない（たたむと進む：releaseHook）
+    const dirK = h.mode === 'open' ? 0.35 + 0.95 * THREE.MathUtils.clamp(-h.v.z / Math.max(0.3, hs), 0, 1) : 0.15;
+    S.k = Math.min(CFG.kMax, S.k + (h.contact > 0.15 ? Math.min(1, hs / 2.5) * Math.min(1, h.contact * 1.5) : 0) * dirK * CFG.kneadRate * dt * (1 - slip * 0.7));
+    if (h._st && h.mode === 'open' && sticky > 0.2) trig(h, sticky * 0.35, 60); // べたつきが指に
+    // 手の傾き
+    h.tilt += (THREE.MathUtils.clamp(h.v.z * 0.03, -0.3, 0.3) - h.depth * 0.02 - h.tilt) * Math.min(1, dt * 9);
+    h.roll += (THREE.MathUtils.clamp(-h.v.x * 0.04, -0.4, 0.4) - h.roll) * Math.min(1, dt * 9);
+  }
+  S.flour = Math.max(0, S.flour - (work * 0.002 + CFG.flourUse * dt));
+  // なめらかにする（となりと揃える）・凹みが残る・丸くまとまる
+  shapeTarget(k, over);
+  const sm = CFG.smooth;
+  for (let i = 0; i < N; i++) {
+    if (stuck[i] && stuck[i] !== 3) continue;
+    const i3 = i * 3; let ax = 0, ay = 0, az = 0, rx = 0, ry = 0, rz = 0; const a = NBO[i], b = NBO[i + 1];
+    for (let j = a; j < b; j++) { const n3 = NB[j] * 3; ax += X[n3] - REST[n3]; ay += X[n3 + 1] - REST[n3 + 1]; az += X[n3 + 2] - REST[n3 + 2]; rx += REST[n3]; ry += REST[n3 + 1]; rz += REST[n3 + 2]; }
+    const c = 1 / (b - a), sw = stuck[i] ? sm * (1 - 0.6 * HW[i]) : sm;
+    const ux = X[i3] - REST[i3], uy = X[i3 + 1] - REST[i3 + 1], uz = X[i3 + 2] - REST[i3 + 2];
+    X[i3] += (ax * c - ux) * sw; X[i3 + 1] += (ay * c - uy) * sw; X[i3 + 2] += (az * c - uz) * sw;
+    // しわ（形の記憶のでこぼこ）がだんだんならされる
+    const rs = Math.min(1, CFG.restSmooth * dt);
+    REST[i3] += (rx * c - REST[i3]) * rs; REST[i3 + 1] += (ry * c - REST[i3 + 1]) * rs; REST[i3 + 2] += (rz * c - REST[i3 + 2]) * rs;
+    if (stuck[i]) continue;
+    // 凹みが残る（こね始めほど）
+    REST[i3] += (X[i3] - REST[i3]) * plast * dt; REST[i3 + 1] += (X[i3 + 1] - REST[i3 + 1]) * plast * dt; REST[i3 + 2] += (X[i3 + 2] - REST[i3 + 2]) * plast * dt;
+    // 丸くまとまる（こねるほど強い）
+    const bx = BASE[i3] + centX, by = BASE[i3 + 1], bz = BASE[i3 + 2] + centZ;
+    REST[i3] += (bx - REST[i3]) * tension * dt; REST[i3 + 1] += (by - REST[i3 + 1]) * tension * dt; REST[i3 + 2] += (bz - REST[i3 + 2]) * tension * dt;
+  }
+}
+function releaseHand(h, kind) {
+  if (kind === 'snap') rumble(0.3, 0.6, 90);
+  for (let i = 0; i < N; i++) if (stuck[i] && owner[i] === h.idx) {
+    if (kind === 'snap') { const i3 = i * 3; Vv[i3] = (REST[i3] - X[i3]) * 3; Vv[i3 + 1] = (REST[i3 + 1] - X[i3 + 1]) * 3; Vv[i3 + 2] = (REST[i3 + 2] - X[i3 + 2]) * 3; }
+    stuck[i] = 0;
+  }
+  h.gripN = 0;
+}
+function releaseAll(kind) { for (const h of hands) { releaseHand(h, kind); releaseHook(h, true); releasePin(h); } }
+// 指を開く：引っかけていた生地をその場に置く（たたまれる）
+function releaseHook(h, quiet) {
+  if (!h.hookN) return;
+  let n = 0, mx = 0, my = 0, mz = 0;
+  for (let i = 0; i < N; i++) if (stuck[i] === 3 && owner[i] === h.idx) {
+    const i3 = i * 3; stuck[i] = 0; Vv[i3 + 1] = -2.5; n++; mx += X[i3]; my += X[i3 + 1]; mz += X[i3 + 2];
+    REST[i3] += (X[i3] - REST[i3]) * 0.5; REST[i3 + 2] += (X[i3 + 2] - REST[i3 + 2]) * 0.5; // 持ってきた所に置かれる
+  }
+  const moved = Math.hypot(h.pos.x - h.hookAt.x, h.pos.z - h.hookAt.z);
+  if (!quiet && n > 12 && moved > 0.6 && S.state === 'knead') { // たたんだ
+    S.k = Math.min(CFG.kMax, S.k + CFG.foldK * Math.min(1, moved / 1.5) * Math.min(1, n / 50));
+    puffAt(mx / n, my / n, mz / n, 8, 0.5); rumble(0.25, 0.35, 70);
+  }
+  h.hookN = 0;
+}
+function releasePin(h) { for (let i = 0; i < N; i++) if (stuck[i] === 4 && owner[i] === h.idx) stuck[i] = 0; h.pinN = 0; }
+function tearOff(h) {
+  // ブツッ：生地は戻り、手は引いていた向きへ飛ぶ
+  let dx = 0, dy = 0, dz = 0;
+  for (let i = 0; i < N; i++) if (stuck[i] && stuck[i] !== 4 && owner[i] === h.idx) { const i3 = i * 3; dx += X[i3] - REST[i3]; dy += X[i3 + 1] - REST[i3 + 1]; dz += X[i3 + 2] - REST[i3 + 2]; Vv[i3] = (REST[i3] - X[i3]) * 6; Vv[i3 + 1] = (REST[i3 + 1] - X[i3 + 1]) * 6; Vv[i3 + 2] = (REST[i3 + 2] - X[i3 + 2]) * 6; stuck[i] = 0; puffAt(X[i3], X[i3 + 1], X[i3 + 2], 1); }
+  h.grip = false; h.gripN = 0; h.hookN = 0; h.blockGrip = true;
+  const l = Math.hypot(dx, dy, dz) || 1; h.flyV.set(dx / l * 9, Math.max(1, dy / l * 9), dz / l * 9); h.flyT = 0.3;
+  rumble(1, 0.7, 160); shake = 0.25;
+}
+
+// ---------------------------------------------------------------- 焼く
+let bread = null, shake = 0;
+const oven = new THREE.Group(), inner = new THREE.MeshStandardMaterial({ color: '#140805', roughness: 1, emissive: '#000' });
+const door = new THREE.Group();
+{
+  const body = new THREE.MeshStandardMaterial({ color: '#6b3a26', roughness: 0.7 });
+  const mw = CFG.ovenW, W = 2 * mw + 1.2, H = 3.4, Dp = 3.0, mh = 2.3;
+  const add = (g, mat, x, y, z) => { const m = new THREE.Mesh(g, mat); m.position.set(x, y, z); m.castShadow = m.receiveShadow = true; oven.add(m); };
+  add(new THREE.BoxGeometry(W, H, 0.4), body, 0, H / 2, -Dp); add(new THREE.BoxGeometry(W, 0.4, Dp), body, 0, H, -Dp / 2);
+  for (const sg of [-1, 1]) add(new THREE.BoxGeometry((W - 2 * mw) / 2, H, Dp), body, sg * (mw + (W - 2 * mw) / 4), H / 2, -Dp / 2);
+  add(new THREE.BoxGeometry(2 * mw, H - mh, 0.5), body, 0, mh + (H - mh) / 2, -0.25);
+  add(new THREE.BoxGeometry(W, 3, Dp), body, 0, -1.55, -Dp / 2);
+  add(new THREE.PlaneGeometry(2 * mw, mh), inner, 0, mh / 2, -Dp + 0.25);
+  door.position.set(0, 0.02, 0.06); oven.add(door);
+  const dm = new THREE.Mesh(new THREE.BoxGeometry(2 * mw, mh, 0.08), new THREE.MeshStandardMaterial({ color: '#4a2a1c', roughness: 0.5, metalness: 0.2 })); dm.position.y = mh / 2; dm.castShadow = true; door.add(dm);
+  const hd = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, mw * 1.2, 10), new THREE.MeshStandardMaterial({ color: '#c9c3b8', metalness: 0.7, roughness: 0.3 })); hd.rotation.z = Math.PI / 2; hd.position.set(0, mh - 0.35, 0.14); door.add(hd);
+}
+oven.position.set(0, 0, -CFG.BD - CFG.ovenGap); scene.add(oven);
+let doorOpen = 0;
+function startBake() { releaseAll('soft'); S.state = 'toOven'; S.t = 0; S.from = new THREE.Vector3(centX, 0, centZ); }
+// 焼き上がり：焼く時の生地の形そのものが、ふくらむ。こね具合・こねた場所の偏り・打ち粉で個性が出る
+const noise3 = (x, y, z) => Math.sin(x * 1.7 + Math.sin(z * 2.3)) * Math.cos(z * 1.9 + Math.sin(y * 2.9)) + 0.5 * Math.sin(x * 4.1 + y * 3.3 + z * 2.7);
+function makeBread() {
+  const kc = Math.min(1, S.k), over = Math.max(0, S.k - 1) / (CFG.kMax - 1);
+  const rise = THREE.MathUtils.smoothstep(kc, 0.15, 0.85) * (1 - over * 0.55); // ふくらむ力
+  // こねた場所の偏り：となりとならして、よくこねた所ほど、よくふくらむ
+  const kv = Float32Array.from(KV), tmpk = new Float32Array(N);
+  for (let it = 0; it < 6; it++) { for (let i = 0; i < N; i++) { let a = kv[i], c = 1; for (let j = NBO[i]; j < NBO[i + 1]; j++) { a += kv[NB[j]]; c++; } tmpk[i] = a / c; } kv.set(tmpk); }
+  let mean = 0; for (let i = 0; i < N; i++) mean += kv[i]; mean = mean / N || 1e-3;
+  let bx = 0, bz = 0, sw = 0; for (let i = 0; i < N; i++) { bx += (X[i * 3] - centX) * kv[i]; bz += (X[i * 3 + 2] - centZ) * kv[i]; sw += kv[i]; }
+  const lop = sw ? Math.hypot(bx, bz) / sw : 0; // 偏りの大きさ
+  // 形：いまの生地をならす（よくこねた生地ほど、なめらか）
+  const P = new Float32Array(N * 3), T = new Float32Array(N * 3);
+  let maxR = 0.1; for (let i = 0; i < N; i++) { P[i * 3] = X[i * 3] - centX; P[i * 3 + 1] = X[i * 3 + 1]; P[i * 3 + 2] = X[i * 3 + 2] - centZ; maxR = Math.max(maxR, Math.hypot(P[i * 3], P[i * 3 + 2])); }
+  // ちょうどいいタイミング（よくこねた・こねすぎていない）なら、多少の凹みや、こねた場所の偏りはゆるす
+  const good = THREE.MathUtils.smoothstep(kc, 0.65, 0.8) * (1 - THREE.MathUtils.smoothstep(over, 0.25, 0.45));
+  for (let i = 0; i < N * 3; i++) P[i] += (BASE[i] - P[i]) * good * 0.75; // きれいな丸へ寄せる
+  const iters = 2 + Math.round(kc * 8 * (1 - over * 0.6));
+  for (let it = 0; it < iters; it++) { for (let i = 0; i < N; i++) { let ax = 0, ay = 0, az = 0, c = 0; for (let j = NBO[i]; j < NBO[i + 1]; j++) { const n = NB[j] * 3; ax += P[n]; ay += P[n + 1]; az += P[n + 2]; c++; } T[i * 3] = P[i * 3] * 0.5 + ax / c * 0.5; T[i * 3 + 1] = P[i * 3 + 1] * 0.5 + ay / c * 0.5; T[i * 3 + 2] = P[i * 3 + 2] * 0.5 + az / c * 0.5; } P.set(T); }
+  const EL = elong(), bag = THREE.MathUtils.smoothstep(EL.e, 0.4, 1.0); // フランスパンらしさ
+  let mAl = 0.1, mAc = 0.1; for (let i = 0; i < N; i++) { mAl = Math.max(mAl, Math.abs(P[i * 3] * EL.px + P[i * 3 + 2] * EL.pz)); mAc = Math.max(mAc, Math.abs(-P[i * 3] * EL.pz + P[i * 3 + 2] * EL.px)); }
+  const col = new Float32Array(N * 3), cA = new THREE.Color(), seed = Math.random() * 10;
+  const crustTop = new THREE.Color('#9c4f17').lerp(new THREE.Color('#c99a62'), 1 - rise), crustSide = new THREE.Color('#d9a25a').lerp(new THREE.Color('#d8bf94'), 1 - rise);
+  const flourOn = Math.min(1, S.flour);
+  for (let i = 0; i < N; i++) {
+    const i3 = i * 3; let x = P[i3], y = P[i3 + 1], z = P[i3 + 2];
+    const f = 1 + (Math.min(2, kv[i] / mean) - 1) * (1 - good * 0.85), ri = rise * (0.5 + 0.5 * f);
+    const al0 = x * EL.px + z * EL.pz, ac0 = -x * EL.pz + z * EL.px;
+    const rho = Math.min(1, Math.hypot(al0 / mAl, ac0 / mAc));
+    // ふくらむ：上へ大きく、横へ少し。まん中が丸く持ち上がる
+    x *= 1 + 0.28 * ri; z *= 1 + 0.28 * ri;
+    y = y * (1 + 1.1 * ri * (1 - 0.55 * bag)) + ri * 0.7 * (1 - 0.5 * bag) * (1 - rho * rho) * (y > 0.05 ? 1 : 0);
+    // こね不足：ごつごつ。こねすぎ：表面が裂ける
+    const nn = noise3(x * 1.3 + seed, y * 1.3, z * 1.3);
+    const crack = over > 0 ? Math.pow(Math.abs(Math.sin(x * 7 + seed) * Math.sin(z * 6.3 - seed) + Math.sin((x + z) * 5)), 6) : 0;
+    if (y > 0.05) y += nn * (1 - kc) * 0.22 - crack * over * 0.25;
+    if (y > 0.05) { const s2 = 1 + nn * (1 - kc) * 0.08; x *= s2; z *= s2; }
+    // クープ（切れ目）：うまくこねた時だけ、まっすぐ開く
+    let coupe = 0; if (kc > 0.7 && over < 0.4 && y > 0.3) {
+      if (bag > 0.5) { // フランスパン：ななめの切れ目が何本も
+        const al = x * EL.px + z * EL.pz, ac = -x * EL.pz + z * EL.px, seg = mAl * 0.5, n = Math.max(-2, Math.min(2, Math.round(al / seg)));
+        const d = Math.abs((al - n * seg) - ac * 1.4); coupe = Math.max(0, 1 - d / 0.14) * Math.max(0, 1 - Math.abs(ac) / (mAc * 0.6)) * Math.max(0, 1 - Math.abs(al) / (mAl * 1.05)) * Math.min(1, (kc - 0.6) * 3);
+      } else { const d = Math.min(Math.abs(x * 0.8 - z * 0.6), Math.abs(x * 0.6 + z * 0.8)); coupe = Math.max(0, 1 - d / 0.16) * (1 - rho) * (kc - 0.6) * 2.5; }
+      y -= coupe * 0.12; }
+    P[i3] = x; P[i3 + 1] = Math.max(0.0, y); P[i3 + 2] = z;
+    // 焼き色：上ほど濃い。切れ目と裂け目は白っぽい。打ち粉が残ると白い粉
+    const top = THREE.MathUtils.clamp(y / 1.6, 0, 1);
+    cA.copy(crustSide).lerp(crustTop, top);
+    cA.lerp(new THREE.Color('#f3dfb5'), Math.min(1, coupe * 1.4 + crack * over * 1.5));
+    if (flourOn > 0.3 && top > 0.4 && Math.random() < flourOn * 0.35) cA.lerp(new THREE.Color('#ffffff'), 0.7);
+    col[i3] = cA.r; col[i3 + 1] = cA.g; col[i3 + 2] = cA.b;
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(P, 3)); g.setAttribute('color', new THREE.BufferAttribute(col, 3)); g.setIndex(geo.index); g.computeVertexNormals();
+  const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.65 - rise * 0.15 })); m.castShadow = m.receiveShadow = true;
+  const gr = new THREE.Group(); gr.add(m);
+  let H = 0, W = 0; for (let i = 0; i < N; i++) { H = Math.max(H, P[i * 3 + 1]); W = Math.max(W, Math.hypot(P[i * 3], P[i * 3 + 2])); }
+  gr.userData = { puff: rise, H, W, lop: lop / Math.max(0.3, maxR), over, kc, flour: flourOn };
+  return gr;
+}
+function breadIcon(u) {
+  // 右上に並べる：大きさ・高さ・かたより・色で、そのパンの個性を残す
+  const w = 16 + u.W * 7, hgt = Math.max(6, u.H * 11), skew = THREE.MathUtils.clamp(u.lop * 60, 0, 25) * (Math.random() < .5 ? -1 : 1);
+  const c1 = u.over > 0.3 ? '#c8a070' : u.puff > 0.6 ? '#f0b866' : '#d8b98a', c2 = u.puff > 0.6 ? '#a8571c' : '#b08a5a';
+  const rad = u.kc > 0.7 && u.over < 0.4 ? '50% 50% 42% 42% / 70% 70% 30% 30%' : '35% 55% 30% 45% / 60% 50% 30% 30%';
+  $('count').insertAdjacentHTML('beforeend', `<i style="width:${w}px;height:${hgt}px;border-radius:${rad};transform:skewX(${skew}deg);background:radial-gradient(circle at 45% 30%, ${c1}, ${c2} 80%)"></i>`);
+}
+function updateBake(dt) {
+  doorOpen += ((S.state === 'toOven' || S.state === 'bake' ? 1 : 0) - doorOpen) * Math.min(1, dt * 5); door.rotation.x = doorOpen * Math.PI / 2;
+  if (S.state === 'toOven') {
+    S.t += dt; const u = Math.min(1, S.t / 0.9), e = u * u * (3 - 2 * u);
+    dough.position.set(-S.from.x * e, Math.sin(u * Math.PI) * 1.2, (-CFG.BD - CFG.ovenGap - 1.2 - S.from.z) * e); dough.scale.setScalar(1 - 0.3 * e);
+    if (u >= 1) { S.state = 'bake'; S.t = 0; dough.visible = false; rumble(0.5, 0.3, 150); }
+  } else if (S.state === 'bake') {
+    S.t += dt;
+    if (S.t < 1.6) inner.emissive.set('#ff6a1a').multiplyScalar(0.6 + 0.4 * Math.sin(S.t * 12));
+    else if (!bread) {
+      inner.emissive.set('#000'); bread = makeBread(); bread.position.set(0, 0.25, -1.0); bread.userData.t = 0; scene.add(bread);
+      const pk = bread.userData.puff; puffAt(0, 1, 0.4, 30 + pk * 70 | 0, 0.6 + pk * 1.2); rumble(0.3 + pk * 0.7, 0.3 + pk * 0.7, 200 + pk * 200); if (pk > 0.7) flash(0.45);
+      breadIcon(bread.userData);
+    }
+    if (bread) { const t = bread.userData.t += dt; bread.scale.setScalar(0.3 + 0.7 * (1 - (1 - Math.min(1, t / 0.35)) ** 3)); bread.rotation.y = t * 0.6; if (t > 4.2) { scene.remove(bread); bread = null; resetDough(); } }
+  }
+}
+
+// ---------------------------------------------------------------- 演出
+const PN = 500;
+const pPos = new Float32Array(PN * 3).fill(-100), pVel = new Float32Array(PN * 3), pLife = new Float32Array(PN);
+const pGeo = new THREE.BufferGeometry(); pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+scene.add(new THREE.Points(pGeo, new THREE.PointsMaterial({ color: '#fffaf0', size: 0.08, transparent: true, opacity: 0.9, depthWrite: false })));
+let pNext = 0;
+function spark(x, y, z, vx, vy, vz, life) { const j = pNext; pNext = (pNext + 1) % PN; pPos[j * 3] = x; pPos[j * 3 + 1] = y; pPos[j * 3 + 2] = z; pVel[j * 3] = vx; pVel[j * 3 + 1] = vy; pVel[j * 3 + 2] = vz; pLife[j] = life; }
+function puffAt(x, y, z, n, p = 1) { for (let i = 0; i < n; i++) { const a = Math.random() * 7, s = (0.5 + Math.random() * 2) * p; spark(x, y, z, Math.cos(a) * s, 0.5 + Math.random() * 2 * p, Math.sin(a) * s, 0.4 + Math.random() * 0.5); } }
+function sprinkle() { for (let i = 0; i < 80; i++) { const a = Math.random() * 7, r = Math.random() * 1.8; spark(centX + Math.cos(a) * r, 2.8, centZ + Math.sin(a) * r, Math.cos(a) * r, -0.5 - Math.random(), Math.sin(a) * r, 0.9 + Math.random() * 0.5); } rumble(0.05, 0.2, 60); }
+function flash(a) { const f = $('flash'); f.style.transition = 'none'; f.style.opacity = a; requestAnimationFrame(() => { f.style.transition = 'opacity .35s'; f.style.opacity = 0; }); }
+function updateFx(dt) {
+  for (let j = 0; j < PN; j++) {
+    if (pLife[j] <= 0) continue;
+    pLife[j] -= dt; pVel[j * 3 + 1] -= 6 * dt;
+    for (let k = 0; k < 3; k++) pPos[j * 3 + k] += pVel[j * 3 + k] * dt;
+    if (pPos[j * 3 + 1] < 0.03) { pPos[j * 3 + 1] = 0.03; pVel[j * 3] *= 0.3; pVel[j * 3 + 2] *= 0.3; pVel[j * 3 + 1] = 0; }
+    if (pLife[j] <= 0) pPos[j * 3 + 1] = -100;
+  }
+  pGeo.attributes.position.needsUpdate = true;
+}
+function syncScene() {
+  if (dough.visible) {
+    geo.attributes.position.array.set(X); geo.attributes.position.needsUpdate = true; geo.computeVertexNormals(); geo.computeBoundingSphere();
+  }
+  // こねるほど、白くなめらかでつやが出る。打ち粉で白くなる
+  doughMat.color.copy(DOUGH0).lerp(DOUGH1, Math.min(1, S.k)).lerp(OVERC, Math.max(0, S.k - 1) / (CFG.kMax - 1) * 0.5).lerp(FLOURC, Math.min(1, S.flour) * 0.35);
+  doughMat.roughness = 0.95 - 0.6 * Math.min(1, S.k) + Math.max(0, S.k - 1) * 0.6 + Math.min(1, S.flour) * 0.3;
+  flourMat.opacity = Math.min(0.85, S.flour * 0.6); flourDisc.position.x = centX; flourDisc.position.z = centZ;
+  hands.forEach(poseHand);
+}
+
+// ---------------------------------------------------------------- 設定（右下のボタン。値はこのブラウザに保存される）
+const DEF = JSON.parse(JSON.stringify(CFG));
+// [見出し] または [キー, 名前, 最小, 最大, きざみ, 配列の何番目（こね始め0／こね上がり1）, 変えた後にすること]
+const SETTINGS = [
+  ['生地'],
+  ['R', '大きさ（横）', 0.8, 2.6, 0.05, null, 'size'], ['H', '大きさ（高さ）', 0.4, 1.5, 0.05, null, 'size'], ['flatR', 'こね始めの広がり', 1, 2.2, 0.05, null, 'size'], ['flatH', 'こね始めの高さ', 0.15, 1, 0.05, null, 'size'],
+  ['kneadRate', 'こねの進みやすさ', 0.02, 0.5, 0.01], ['rollRate', '細長くなりやすさ', 0, 0.8, 0.01], ['elMax', '細長さの上限', 0, 3, 0.05], ['elRound', '丸に戻る速さ', 0, 0.3, 0.01], ['kMax', 'こねすぎの上限', 1.0, 2.0, 0.05],
+  ['指'],
+  ['weight', '手の重さ（開いた手）', 0, 1, 0.02], ['pushExtra', '奥へ押し出す時の沈み', 0, 1, 0.02], ['backLift', '手前へ戻す時に浮く', 0, 1.5, 0.02],
+  ['hookPress', '指を曲げた時の沈み', 0, 1, 0.02], ['tipR', '指先でふれる範囲', 0.15, 0.9, 0.01], ['thumbR', '親指でふれる範囲', 0.15, 0.9, 0.01],
+  ['hookLift', '引っかけた生地の持ち上がり', 0, 3, 0.05], ['foldK', 'たたむとこねが進む量', 0, 0.2, 0.005], ['pinSlow', '親指で押さえた時の重さ', 0, 10, 0.2],
+  ['fingSpeed', '指の曲がる速さ', 2, 30, 0.5], ['trigFeel', 'トリガーの振動', 0, 1, 0.05],
+  ['手'],
+  ['followFree', '手の速さ（空中）', 3, 40, 1], ['follow', '手の速さ（生地の中）', 2, 25, 0.5], ['followY', '上下の速さ', 2, 25, 0.5],
+  ['reachX', '届く距離（横）', 0.8, 4.5, 0.1], ['reachFwd', '届く距離（奥）', 0.8, 4.5, 0.1], ['reachBack', '届く距離（手前）', 0.3, 3, 0.1],
+  ['homeX', '初期位置（左右の幅）', 0.5, 3.5, 0.1], ['homeZ', '初期位置（前後）', -1.5, 3, 0.1],
+  ['hover', '手の高さ（離した時）', 1.2, 4, 0.1], ['palmR', '手のひらの大きさ', 0.3, 1.3, 0.02],
+  ['感触（こね始め）'],
+  ['sticky', 'べたつき', 0, 2, 0.02, 0], ['visc', '生地の中の重さ', 0, 20, 0.2, 0], ['elastic', '押し返し', 0, 50, 0.5, 0], ['plast', '凹みの残りやすさ', 0, 5, 0.05, 0], ['tension', 'まとまる力', 0, 3, 0.05, 0], ['tearLen', 'ちぎれるまでの長さ', 0.1, 6, 0.1, 0],
+  ['感触（こね上がり）'],
+  ['sticky', 'べたつき', 0, 2, 0.02, 1], ['visc', '生地の中の重さ', 0, 20, 0.2, 1], ['elastic', '押し返し', 0, 50, 0.5, 1], ['plast', '凹みの残りやすさ', 0, 5, 0.05, 1], ['tension', 'まとまる力', 0, 3, 0.05, 1], ['tearLen', 'ちぎれるまでの長さ', 0.1, 6, 0.1, 1],
+  ['感触（全体）'],
+  ['pushBack', '押し返しが手に伝わる', 0, 0.5, 0.01], ['stickHold', 'べたつきの引きとめ', 0, 30, 0.5], ['stickPull', 'べたつきの引き戻し', 0, 20, 0.5], ['gripPull', 'つかんだ時の重さ', 0, 12, 0.25],
+  ['打ち粉'],
+  ['flourAdd', '1回の量', 0.05, 1.2, 0.05], ['slipFrom', '滑りはじめる量', 0.2, 1.6, 0.05],
+];
+const getV = (key, i) => i == null ? CFG[key] : CFG[key][i];
+const setV = (key, i, v) => { if (i == null) CFG[key] = v; else CFG[key][i] = v; };
+function applyAfter(kind) { if (kind === 'size') { makeBase(); resetDough(); } }
+function saveSettings() { const o = {}; for (const e of SETTINGS) if (e.length > 1) o[e[0]] = CFG[e[0]]; localStorage.setItem('pan32cfg', JSON.stringify(o)); }
+function loadSettings() { try { const o = JSON.parse(localStorage.getItem('pan32cfg') || '{}'); for (const k in o) if (k in CFG) CFG[k] = o[k]; } catch (e) {} }
+function buildPanel() {
+  const el = $('setPanel'); el.innerHTML = '';
+  for (const e of SETTINGS) {
+    if (e.length === 1) { el.insertAdjacentHTML('beforeend', `<h3>${e[0]}</h3>`); continue; }
+    const [key, name, mn, mx, stp, idx, after] = e;
+    const lab = document.createElement('label'), v = getV(key, idx);
+    lab.innerHTML = `<span>${name}</span><input type="range" min="${mn}" max="${mx}" step="${stp}" value="${v}"><span class="v">${+v.toFixed(2)}</span>`;
+    const inp = lab.querySelector('input'), out = lab.querySelector('.v');
+    inp.addEventListener('input', () => { setV(key, idx, +inp.value); out.textContent = +(+inp.value).toFixed(2); if (!after) saveSettings(); });
+    inp.addEventListener('change', () => { saveSettings(); applyAfter(after); });
+    inp.addEventListener('keydown', ev => ev.stopPropagation());
+    el.appendChild(lab);
+  }
+  el.insertAdjacentHTML('beforeend', '<div class="row"><button id="setReset">初期値に戻す</button><button id="setDough">新しい生地</button><button id="setClose">閉じる</button></div>');
+  $('setReset').onclick = () => { for (const k in DEF) CFG[k] = JSON.parse(JSON.stringify(DEF[k])); localStorage.removeItem('pan32cfg'); makeBase(); resetDough(); buildPanel(); };
+  $('setDough').onclick = () => resetDough();
+  $('setClose').onclick = () => { el.style.display = 'none'; };
+}
+$('setBtn').onclick = () => { const el = $('setPanel'); const show = el.style.display !== 'block'; if (show) buildPanel(); el.style.display = show ? 'block' : 'none'; $('setBtn').blur(); };
+loadSettings(); makeBase();
+
+// ---------------------------------------------------------------- ループ
+const CAM = new THREE.Vector3(), LOOK = new THREE.Vector3(0, 0.6, -0.6), sV = new THREE.Vector3();
+function resize() {
+  const w = Math.max(1, innerWidth), hh = Math.max(1, innerHeight);
+  renderer.setSize(w, hh); camera.aspect = w / hh; camera.updateProjectionMatrix();
+  const k = Math.max(1, 1.7 / camera.aspect); CAM.set(0, 7.2, 7.4).sub(LOOK).multiplyScalar(k).add(LOOK);
+}
+addEventListener('resize', resize); resize();
+function sim(dt) { step(dt); updateBake(dt); updateFx(dt); shake *= Math.exp(-dt * 9); }
+const G = window.G = { CFG, S, L, R, hands, releaseHook, get KV() { return KV; }, makeBase, get X() { return X; }, get REST() { return REST; }, get stuck() { return stuck; }, resetDough, tick: n => { for (let i = 0; i < n; i++) sim(1 / 60); } };
+resetDough();
+let last = performance.now(), acc = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  acc = Math.min(0.05, acc + (now - last) / 1000); last = now;
+  if (renderer.domElement.width !== Math.round(innerWidth * renderer.getPixelRatio())) resize();
+  while (acc >= 1 / 60 - 1e-4) { acc -= 1 / 60; if (!window.__pause) sim(1 / 60); }
+  camera.position.copy(CAM); if (shake > 0.01) camera.position.add(sV.set((Math.random() - .5) * shake, (Math.random() - .5) * shake, 0));
+  camera.lookAt(LOOK);
+  syncScene(); renderer.render(scene, camera);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

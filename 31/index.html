@@ -79,6 +79,7 @@ const CFG = {
   gripPull: 3.5,                // つかんで引っぱった時の重さ
   kneadRate: 0.12,              // 押しこみながら動かした時間 → こね具合（1秒あたり）
   stretchRate: 0.03,
+  rollRate: 0.12, elMax: 1.6, elRound: 0.04,   // 両手でつかんで引きのばすと、その向きに細長くなる：なりやすさ／上限／押しこねで丸に戻る速さ
   kMax: 1.4,                    // こね具合の上限（1をこえると、こねすぎ：べたつきが戻り、弾力が落ち、ちぎれやすい）            // 引きのばした量 → こね具合
   flourAdd: 0.45, flourMax: 1.6, flourUse: 0.04, // 打ち粉の量
   slipFrom: 0.8,                // 打ち粉がこれ以上で、手が滑りはじめる
@@ -155,18 +156,27 @@ function makeBase() { // 生地の大きさ（設定で変えられる）
 }
 buildDough();
 let stAt, stLen, stOff; // くっついた頂点の、手からの位置
-const S = { k: 0, flour: 0, state: 'knead', t: 0, pairD: 0 };
+const S = { k: 0, flour: 0, state: 'knead', t: 0, pairD: 0, Q: [0, 0] };
 // 生地がまとまろうとする形：こね始めは平たくべちゃっと、ふちもいびつ。こねるほど高く丸く、なめらかになる。こねすぎると、またゆるんでだれる
 function shapeTarget(k, over) {
   const f = k * (1 - 0.75 * over), Rk = CFG.R * (CFG.flatR + (1 - CFG.flatR) * f), Hk = CFG.H * (CFG.flatH + (1 - CFG.flatH) * f);
   const amp = (1 - f) * 0.2 + over * 0.1, lamp = (1 - f) * 0.16 + over * 0.06;
+  // 細長さ：転がした向きと直角に伸び、その分細く低くなる（フランスパン）
+  const { e, px, pz } = elong(), La = 1 + 1.2 * e, Lc = 1 / (1 + 0.55 * e), Hc = 1 / (1 + 0.35 * e);
   for (let i = 0; i < N; i++) {
     const i3 = i * 3, ux = UNIT[i3], uy = UNIT[i3 + 1], uz = UNIT[i3 + 2], s = 1 + amp * OUTN[i] + lamp * LUMPN[i];
-    BASE[i3] = ux * Rk * s; BASE[i3 + 1] = Math.max(0.02, Hk + uy * Hk * (1 + lamp * LUMPN[i])); BASE[i3 + 2] = uz * Rk * s;
+    let x = ux * Rk * s, z = uz * Rk * s;
+    const al = (x * px + z * pz) * La, ac = (-x * pz + z * px) * Lc;
+    BASE[i3] = al * px - ac * pz; BASE[i3 + 1] = Math.max(0.02, (Hk + uy * Hk * (1 + lamp * LUMPN[i])) * Hc); BASE[i3 + 2] = al * pz + ac * px;
   }
+}
+function elong() { // S.Q = 細長さ×(cos2θ, sin2θ)。θ＝引きのばした向き
+  const e = Math.hypot(S.Q[0], S.Q[1]), th = Math.atan2(S.Q[1], S.Q[0]) / 2;
+  return { e, px: Math.cos(th), pz: Math.sin(th) };
 }
 function resetDough() {
   if (!OUTN) { OUTN = new Float32Array(N); LUMPN = new Float32Array(N); }
+  S.Q = [0, 0];
   const ph = [0, 0, 1, 2, 3, 4].map(() => Math.random() * 7), lumps = []; for (let i = 0; i < 10; i++) lumps.push([Math.random() * 2 - 1, Math.random() * 2 - 1, Math.random() * 2 - 1, Math.random() < .5 ? 1 : -0.7]);
   for (let i = 0; i < N; i++) {
     const ux = UNIT[i * 3], uy = UNIT[i * 3 + 1], uz = UNIT[i * 3 + 2], a = Math.atan2(uz, ux);
@@ -176,7 +186,7 @@ function resetDough() {
   shapeTarget(0, 0);
   for (let i = 0; i < N * 3; i++) REST[i] = X[i] = BASE[i];
   Vv.fill(0); KV.fill(0); stuck.fill(0); stOff = new Float32Array(N * 3); stAt = new Float32Array(N * 3); stLen = new Float32Array(N);
-  Object.assign(S, { k: 0, flour: 0, state: 'knead', t: 0, pairD: 0 }); if (typeof hands !== 'undefined') for (const h of hands) { h.grip = false; h.gripN = 0; }
+  Object.assign(S, { k: 0, flour: 0, state: 'knead', t: 0, pairD: 0, Q: [0, 0] }); if (typeof hands !== 'undefined') for (const h of hands) { h.grip = false; h.gripN = 0; }
   dough.position.set(0, 0, 0); dough.visible = true; dough.scale.setScalar(1);
   if (typeof bread !== 'undefined' && bread) { scene.remove(bread); bread = null; }
 }
@@ -348,7 +358,18 @@ function step(dt) {
   }
   // 両手でつかんでいる時：手と手の間がのびた分が「引っぱり」
   const both = L.grip && R.grip && L.gripN && R.gripN;
-  if (both && !S.pairD) S.pairD = L.pos.distanceTo(R.pos); if (!both) S.pairD = 0;
+  if (both && !S.pairD) S.pairD = L.pos.distanceTo(R.pos); if (!both) { S.pairD = 0; S.pairSt = 0; }
+  // 両手で引きのばす → のばした向きに細長くなる（のばした分だけ）
+  if (both && S.state === 'knead') {
+    const dx = R.pos.x - L.pos.x, dz = R.pos.z - L.pos.z, st = Math.max(0, Math.hypot(dx, dz) - S.pairD);
+    const d = st - (S.pairSt || 0);
+    if (d > 0 && st > 0.15) {
+      const a2 = 2 * Math.atan2(dz, dx), g = d * CFG.rollRate;
+      S.Q[0] += Math.cos(a2) * g; S.Q[1] += Math.sin(a2) * g;
+      const m = Math.hypot(S.Q[0], S.Q[1]); if (m > CFG.elMax) { S.Q[0] *= CFG.elMax / m; S.Q[1] *= CFG.elMax / m; }
+    }
+    S.pairSt = st;
+  }
 
   if (S.state !== 'knead') return;
   // --- 生地の頂点
@@ -401,6 +422,8 @@ function step(dt) {
     h.depth = h._d; h.contact = Math.min(1.5, h._c / 60); work += h._w;
     // こねた量（押しこみながら動かす）。粉が多すぎると進みにくい
     const hs = Math.hypot(h.v.x, h.v.z);
+    // 押しこんでこね続けると、少しずつ丸に戻る
+    if (h.contact > 0.15 && h.press > 0.15 && hs > 0.6) { const f = 1 - CFG.elRound * dt * Math.min(1, hs / 3); S.Q[0] *= f; S.Q[1] *= f; }
     S.k = Math.min(CFG.kMax, S.k + (h.contact > 0.15 ? Math.min(1, hs / 2.5) * Math.min(1, h.contact * 1.5) : 0) * CFG.kneadRate * dt * (1 - slip * 0.7));
     // 手の傾き
     h.tilt += (THREE.MathUtils.clamp(h.v.z * 0.03, -0.3, 0.3) - h.depth * 0.02 - h.tilt) * Math.min(1, dt * 9);
@@ -481,23 +504,31 @@ function makeBread() {
   for (let i = 0; i < N * 3; i++) P[i] += (BASE[i] - P[i]) * good * 0.75; // きれいな丸へ寄せる
   const iters = 2 + Math.round(kc * 8 * (1 - over * 0.6));
   for (let it = 0; it < iters; it++) { for (let i = 0; i < N; i++) { let ax = 0, ay = 0, az = 0, c = 0; for (let j = NBO[i]; j < NBO[i + 1]; j++) { const n = NB[j] * 3; ax += P[n]; ay += P[n + 1]; az += P[n + 2]; c++; } T[i * 3] = P[i * 3] * 0.5 + ax / c * 0.5; T[i * 3 + 1] = P[i * 3 + 1] * 0.5 + ay / c * 0.5; T[i * 3 + 2] = P[i * 3 + 2] * 0.5 + az / c * 0.5; } P.set(T); }
+  const EL = elong(), bag = THREE.MathUtils.smoothstep(EL.e, 0.4, 1.0); // フランスパンらしさ
+  let mAl = 0.1, mAc = 0.1; for (let i = 0; i < N; i++) { mAl = Math.max(mAl, Math.abs(P[i * 3] * EL.px + P[i * 3 + 2] * EL.pz)); mAc = Math.max(mAc, Math.abs(-P[i * 3] * EL.pz + P[i * 3 + 2] * EL.px)); }
   const col = new Float32Array(N * 3), cA = new THREE.Color(), seed = Math.random() * 10;
   const crustTop = new THREE.Color('#9c4f17').lerp(new THREE.Color('#c99a62'), 1 - rise), crustSide = new THREE.Color('#d9a25a').lerp(new THREE.Color('#d8bf94'), 1 - rise);
   const flourOn = Math.min(1, S.flour);
   for (let i = 0; i < N; i++) {
     const i3 = i * 3; let x = P[i3], y = P[i3 + 1], z = P[i3 + 2];
     const f = 1 + (Math.min(2, kv[i] / mean) - 1) * (1 - good * 0.85), ri = rise * (0.5 + 0.5 * f);
-    const rho = Math.min(1, Math.hypot(x, z) / maxR);
+    const al0 = x * EL.px + z * EL.pz, ac0 = -x * EL.pz + z * EL.px;
+    const rho = Math.min(1, Math.hypot(al0 / mAl, ac0 / mAc));
     // ふくらむ：上へ大きく、横へ少し。まん中が丸く持ち上がる
     x *= 1 + 0.28 * ri; z *= 1 + 0.28 * ri;
-    y = y * (1 + 1.1 * ri) + ri * 0.7 * (1 - rho * rho) * (y > 0.05 ? 1 : 0);
+    y = y * (1 + 1.1 * ri * (1 - 0.55 * bag)) + ri * 0.7 * (1 - 0.5 * bag) * (1 - rho * rho) * (y > 0.05 ? 1 : 0);
     // こね不足：ごつごつ。こねすぎ：表面が裂ける
     const nn = noise3(x * 1.3 + seed, y * 1.3, z * 1.3);
     const crack = over > 0 ? Math.pow(Math.abs(Math.sin(x * 7 + seed) * Math.sin(z * 6.3 - seed) + Math.sin((x + z) * 5)), 6) : 0;
     if (y > 0.05) y += nn * (1 - kc) * 0.22 - crack * over * 0.25;
     if (y > 0.05) { const s2 = 1 + nn * (1 - kc) * 0.08; x *= s2; z *= s2; }
     // クープ（切れ目）：うまくこねた時だけ、まっすぐ開く
-    let coupe = 0; if (kc > 0.7 && over < 0.4 && y > 0.3) { const d = Math.min(Math.abs(x * 0.8 - z * 0.6), Math.abs(x * 0.6 + z * 0.8)); coupe = Math.max(0, 1 - d / 0.16) * (1 - rho) * (kc - 0.6) * 2.5; y -= coupe * 0.12; }
+    let coupe = 0; if (kc > 0.7 && over < 0.4 && y > 0.3) {
+      if (bag > 0.5) { // フランスパン：ななめの切れ目が何本も
+        const al = x * EL.px + z * EL.pz, ac = -x * EL.pz + z * EL.px, seg = mAl * 0.5, n = Math.max(-2, Math.min(2, Math.round(al / seg)));
+        const d = Math.abs((al - n * seg) - ac * 1.4); coupe = Math.max(0, 1 - d / 0.14) * Math.max(0, 1 - Math.abs(ac) / (mAc * 0.6)) * Math.max(0, 1 - Math.abs(al) / (mAl * 1.05)) * Math.min(1, (kc - 0.6) * 3);
+      } else { const d = Math.min(Math.abs(x * 0.8 - z * 0.6), Math.abs(x * 0.6 + z * 0.8)); coupe = Math.max(0, 1 - d / 0.16) * (1 - rho) * (kc - 0.6) * 2.5; }
+      y -= coupe * 0.12; }
     P[i3] = x; P[i3 + 1] = Math.max(0.0, y); P[i3 + 2] = z;
     // 焼き色：上ほど濃い。切れ目と裂け目は白っぽい。打ち粉が残ると白い粉
     const top = THREE.MathUtils.clamp(y / 1.6, 0, 1);
@@ -575,7 +606,7 @@ const DEF = JSON.parse(JSON.stringify(CFG));
 const SETTINGS = [
   ['生地'],
   ['R', '大きさ（横）', 0.8, 2.6, 0.05, null, 'size'], ['H', '大きさ（高さ）', 0.4, 1.5, 0.05, null, 'size'], ['flatR', 'こね始めの広がり', 1, 2.2, 0.05, null, 'size'], ['flatH', 'こね始めの高さ', 0.15, 1, 0.05, null, 'size'],
-  ['kneadRate', 'こねの進みやすさ', 0.02, 0.5, 0.01], ['kMax', 'こねすぎの上限', 1.0, 2.0, 0.05],
+  ['kneadRate', 'こねの進みやすさ', 0.02, 0.5, 0.01], ['rollRate', '細長くなりやすさ', 0, 0.8, 0.01], ['elMax', '細長さの上限', 0, 3, 0.05], ['elRound', '丸に戻る速さ', 0, 0.3, 0.01], ['kMax', 'こねすぎの上限', 1.0, 2.0, 0.05],
   ['手'],
   ['followFree', '手の速さ（空中）', 3, 40, 1], ['follow', '手の速さ（生地の中）', 2, 25, 0.5], ['followY', '上下の速さ', 2, 25, 0.5],
   ['reachX', '届く距離（横）', 0.8, 4.5, 0.1], ['reachFwd', '届く距離（奥）', 0.8, 4.5, 0.1], ['reachBack', '届く距離（手前）', 0.3, 3, 0.1],
