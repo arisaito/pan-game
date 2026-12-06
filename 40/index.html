@@ -1,0 +1,619 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>40 体重をかけてこねる（つかむと体が動く）</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #140e0a; }
+  body { font-family: "Hiragino Maru Gothic ProN", "Hiragino Sans", system-ui, sans-serif; color: #fff3e0; }
+  canvas { display: block; }
+  #help {
+    position: fixed; left: 12px; bottom: 10px; font-size: 12px; line-height: 1.6;
+    color: rgba(255,243,224,.75); background: rgba(0,0,0,.35); padding: 6px 10px; border-radius: 8px;
+    pointer-events: none; transition: opacity 1.2s;
+  }
+  #made { position: fixed; right: 16px; top: 14px; display: flex; gap: 6px; pointer-events: none; }
+  #made i { width: 22px; height: 18px; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #f6c477, #c9792e 55%, #8a4a18); box-shadow: 0 2px 4px rgba(0,0,0,.5); }
+  #made i.pop { animation: pop .4s ease-out; }
+  @keyframes pop { 0% { transform: scale(2.2); } 100% { transform: scale(1); } }
+  #flash { position: fixed; inset: 0; pointer-events: none; opacity: 0; background: #ffecbe; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="help">L／Rスティック：その手をはじく　　LT／RT：その場をつかむ（つかんだ手のスティックは、体を反対へ動かす）<br>片手で生地を押さえて、もう片手で奥へ伸ばす → 押さえた手をはなすと、たたまれる（奥のこね場で）　　Start：やりなおし</div>
+<div id="made"></div>
+<div id="flash"></div>
+<script type="module">
+import * as THREE from 'three';
+import { MarchingCubes } from 'three/addons/objects/MarchingCubes.js';
+
+// ===== 調整用パラメータ（長さは、台の横幅の半分=1） =====
+const CFG = {
+  // 台（奥が高い坂。なにもしないと、生地も体も手前へずり落ちる）
+  top: -1.4, bottom: 1.0, side: 1.0,  // 台の範囲（y は手前がプラス）
+  zoneY: -0.3,        // これより奥が「こね場」。ここでたたまないと、こねが進まない
+  // 生地
+  rings: 4, spacing: 0.05, pr: 0.026, drawR: 0.047,
+  slide: 0.5,         // 生地が坂をずり落ちる強さ
+  fric: 3.0, drag2: 1.4,
+  spring0: 0.35, spring1: 0.6, // となり同士のつながりの強さ（こね始め → こね終わり）
+  yield: 0.06, plastic: 6,     // これ以上伸ばす（縮める）と、その長さが残る
+  round0: 0.03, round1: 0.8,   // 元の長さに戻る速さ（こねるほど、まとまる）
+  transfer: 0.4,      // 手の勢いが生地に伝わる割合
+  pinR: 0.16,         // つかんだ時に、押さえられる生地の範囲
+  stretchAdd: 0.55,   // たたんだ後の長さより、これだけ（初めの長さの何倍分）伸びたら「伸びた」
+  folds: 7,           // 何回たためば焼けるか
+  failFrac: 0.5,
+  // 体（climb のように、つかんだ手で体を引き上げる）
+  bodyY0: 1.2,        // 体の初めの位置（台の手前）
+  bodyMinY: -0.35, bodyMaxY: 1.25, bodyMaxX: 0.85,
+  bodyFall: 1.3,      // 体が手前へずり落ちる強さ
+  bodyDamp: 4,
+  bodyImp: 0.3,       // つかんだ手のスティック → 体が反対へ動く勢い（手の何倍か）
+  shoulder: 0.24,     // 肩の幅（半分）
+  arm: 0.82,          // 腕の長さ
+  // 手（はじいた分だけ動き、戻る）
+  impulse: 6.5, armDamp: 7, armReturn: 3,
+  restOff: [0, -0.42], // 何もしない時の、肩から手の位置（前へ）
+  handR: 0.1,
+};
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const rnd = (a, b) => a + Math.random() * (b - a);
+const onBoard = (x, y) => Math.abs(x) <= CFG.side && y >= CFG.top && y <= CFG.bottom;
+
+// ===== 入力 =====
+const keys = new Set();
+addEventListener('keydown', e => { keys.add(e.code); if (e.code === 'KeyR') resetAll(); });
+addEventListener('keyup', e => keys.delete(e.code));
+let pad = null, startPrev = false;
+function dz(x, y) { const m = Math.hypot(x, y); if (m < 0.15) return [0, 0]; const k = Math.min(1, (m - 0.15) / 0.8) / m; return [x * k, y * k]; }
+function readInput() {
+  const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+  pad = null; for (const p of pads) if (p) { pad = p; break; }
+  let L = [0, 0], R = [0, 0], lt = 0, rt = 0, start = false;
+  if (pad) {
+    L = dz(pad.axes[0] || 0, pad.axes[1] || 0); R = dz(pad.axes[2] || 0, pad.axes[3] || 0);
+    lt = pad.buttons[6] ? pad.buttons[6].value : 0; rt = pad.buttons[7] ? pad.buttons[7].value : 0;
+    start = !!(pad.buttons[9] && pad.buttons[9].pressed);
+  }
+  const kv = (a, b) => (keys.has(a) ? 1 : 0) - (keys.has(b) ? 1 : 0);
+  const kl = [kv('KeyD', 'KeyA'), kv('KeyS', 'KeyW')], kr = [kv('KeyL', 'KeyJ'), kv('KeyK', 'KeyI')];
+  if (kl[0] || kl[1]) { const m = Math.hypot(...kl); L = [kl[0] / m, kl[1] / m]; }
+  if (kr[0] || kr[1]) { const m = Math.hypot(...kr); R = [kr[0] / m, kr[1] / m]; }
+  if (keys.has('KeyQ')) lt = 1; if (keys.has('KeyU')) rt = 1;
+  if (start && !startPrev) resetAll();
+  startPrev = start;
+  return { L, R, lt, rt };
+}
+function rumble(ms, strong, weak) {
+  const a = pad && pad.vibrationActuator;
+  if (a && a.playEffect) a.playEffect('dual-rumble', { duration: ms, strongMagnitude: strong, weakMagnitude: weak }).catch(() => {});
+}
+
+// ===== 体と手 =====
+const body = { x: 0, y: CFG.bodyY0, vx: 0, vy: 0 };
+const shoulderOf = h => ({ x: body.x + h.side * CFG.shoulder, y: body.y });
+function makeHand(side) {
+  return { side, ox: CFG.restOff[0], oy: CFG.restOff[1], ovx: 0, ovy: 0, x: 0, y: 0, vx: 0, vy: 0, sp: [0, 0], curl: 0,
+    pin: null,       // つかんでいる場所 {x,y}
+    pinned: [],      // 押さえている生地の粒 {i, ox, oy}
+    trigPrev: 0, hitCd: 0, glow: 0 };
+}
+const hands = [makeHand(-1), makeHand(1)];
+function placeHands() {
+  for (const h of hands) {
+    if (h.pin) { h.x = h.pin.x; h.y = h.pin.y; continue; }
+    const s = shoulderOf(h); h.x = s.x + h.ox; h.y = s.y + h.oy;
+  }
+}
+
+// ===== 生地 =====
+let L0 = 1, P = [], S = [], prog = 0, folds = 0, stretched = false, elong = 1;
+let state = 'play', stT = 0, made = 0, failT = 0, t = 0, spawnT = 0;
+let bread = null;
+function respawn() {
+  P = [];
+  const n = CFG.rings, sp = CFG.spacing, px = rnd(-0.15, 0.15), py = -0.65;
+  for (let q = -n; q <= n; q++) for (let r = -n; r <= n; r++) {
+    if (Math.abs(q + r) > n) continue;
+    const qx = sp * (q + r / 2), qy = sp * (r * Math.sqrt(3) / 2);
+    P.push({ x: px + qx, y: py + qy, vx: 0, vy: 0, q0x: qx, q0y: qy, qx, qy, s: 0.85 + Math.random() * 0.3, jy: rnd(-0.6, 0.6), off: false, drop: 0, dv: 0 });
+  }
+  S = [];
+  for (let i = 0; i < P.length; i++) for (let j = i + 1; j < P.length; j++) {
+    const d = Math.hypot(P[i].x - P[j].x, P[i].y - P[j].y); if (d < sp * 1.5) S.push({ a: i, b: j, rest: d, rest0: d });
+  }
+  L0 = 1; L0 = shapeInfo().len ** 2;
+  prog = 0; folds = 0; stretched = false; baseLen = 99; state = 'play'; stT = 0; failT = 0; spawnT = 0;
+  for (const h of hands) h.pinned = [];
+}
+function resetAll() {
+  body.x = 0; body.y = CFG.bodyY0; body.vx = body.vy = 0;
+  for (const h of hands) { h.pin = null; h.pinned = []; h.ox = CFG.restOff[0]; h.oy = CFG.restOff[1]; h.ovx = h.ovy = 0; }
+  respawn();
+}
+function centroid() { let x = 0, y = 0; for (const p of P) { x += p.x; y += p.y; } return { x: x / P.length, y: y / P.length }; }
+// 細長さ（主軸の長さの比）と、その向き
+function shapeInfo() {
+  const c = centroid(); let xx = 0, yy = 0, xy = 0;
+  for (const p of P) { const dx = p.x - c.x, dy = p.y - c.y; xx += dx * dx; yy += dy * dy; xy += dx * dy; }
+  const tr = xx + yy, det = xx * yy - xy * xy, d = Math.sqrt(Math.max(0, tr * tr / 4 - det));
+  const l1 = tr / 2 + d, l2 = Math.max(1e-9, tr / 2 - d);
+  return { c, ratio: Math.sqrt(l1 / l2), len: Math.sqrt(l1 / L0) }; // len：いちばん長い向きの長さ（初めの何倍か）
+}
+
+// ===== 手の操作 =====
+function updateHands(dt, inp) {
+  const sticks = [inp.L, inp.R], trig = [inp.lt, inp.rt];
+  for (let i = 0; i < 2; i++) {
+    const h = hands[i], s = sticks[i], m = Math.hypot(s[0], s[1]), mp = Math.hypot(h.sp[0], h.sp[1]);
+    // スティックを「倒した分」だけ、はじく
+    if (m > mp + 1e-4) {
+      const ix = (s[0] - h.sp[0]) * CFG.impulse, iy = (s[1] - h.sp[1]) * CFG.impulse;
+      if (h.pin) {
+        // つかんでいる手：手は動かず、体が反対へ動く（手前に引くと、体が前へ出る）
+        body.vx -= ix * CFG.bodyImp; body.vy -= iy * CFG.bodyImp;
+        h.glow = 1; rumble(60, Math.min(0.6, Math.hypot(ix, iy) * 0.08), 0.1);
+      } else {
+        h.ovx += ix; h.ovy += iy;
+        if (Math.hypot(ix, iy) > 1.2) { h.curl = 1; rumble(35, 0, Math.min(0.5, Math.hypot(ix, iy) * 0.06)); }
+      }
+    }
+    h.sp = [s[0], s[1]];
+    // つかむ（その場所に手が固定される。下にある生地も押さえる）
+    const tg = trig[i];
+    if (tg > 0.5 && h.trigPrev <= 0.5 && state === 'play' && onBoard(h.x, h.y)) {
+      h.pin = { x: h.x, y: h.y }; h.ovx = h.ovy = 0;
+      h.pinned = [];
+      P.forEach((p, j) => { const dx = p.x - h.x, dy = p.y - h.y; if (dx * dx + dy * dy < CFG.pinR * CFG.pinR) h.pinned.push({ i: j, ox: dx, oy: dy }); });
+      rumble(70, h.pinned.length ? 0.35 : 0.2, 0.25); h.glow = 1;
+      ring(h.x, h.y, 0.08, h.pinned.length ? '#ffd27a' : '#ffffff');
+    }
+    if (tg <= 0.5 && h.pin) {
+      // 伸ばした生地を押さえていた手をはなすと、生地がくるっとたたまれる
+      if (h.pinned.length && stretched) foldNow();
+      // はなす：今の位置から、ふつうの手に戻る
+      const sh = shoulderOf(h); h.ox = h.pin.x - sh.x; h.oy = h.pin.y - sh.y; h.pin = null; h.pinned = [];
+    }
+    h.trigPrev = tg;
+    h.curl = Math.max(h.pin ? 0.85 : 0, h.curl - dt * 3);
+    h.glow = Math.max(0, h.glow - dt * 3);
+    if (h.hitCd > 0) h.hitCd -= dt;
+  }
+}
+function stepBody(dt) {
+  // 坂なので、体は手前へずり落ちる
+  body.vy += CFG.bodyFall * dt;
+  const f = Math.exp(-CFG.bodyDamp * dt); body.vx *= f; body.vy *= f;
+  body.x += body.vx * dt; body.y += body.vy * dt;
+  // つかんでいる手からは、腕の長さより離れられない（ぶら下がる）
+  for (let k = 0; k < 2; k++) for (const h of hands) {
+    if (!h.pin) continue;
+    const sh = shoulderOf(h), dx = sh.x - h.pin.x, dy = sh.y - h.pin.y, d = Math.hypot(dx, dy);
+    if (d > CFG.arm) {
+      const ex = dx / d * (d - CFG.arm), ey = dy / d * (d - CFG.arm);
+      body.x -= ex; body.y -= ey;
+      const vr = (body.vx * dx + body.vy * dy) / d; if (vr > 0) { body.vx -= dx / d * vr; body.vy -= dy / d * vr; }
+    }
+  }
+  if (body.y > CFG.bodyMaxY) { body.y = CFG.bodyMaxY; body.vy = Math.min(0, body.vy); }
+  if (body.y < CFG.bodyMinY) { body.y = CFG.bodyMinY; body.vy = Math.max(0, body.vy); }
+  body.x = clamp(body.x, -CFG.bodyMaxX, CFG.bodyMaxX);
+  // ふつうの手：肩から伸びて、はじいた分だけ動き、戻る
+  for (const h of hands) {
+    const px = h.x, py = h.y;
+    if (!h.pin) {
+      h.ovx += (CFG.restOff[0] - h.ox) * CFG.armReturn * dt; h.ovy += (CFG.restOff[1] - h.oy) * CFG.armReturn * dt;
+      const g = Math.exp(-CFG.armDamp * dt); h.ovx *= g; h.ovy *= g;
+      h.ox += h.ovx * dt; h.oy += h.ovy * dt;
+      const d = Math.hypot(h.ox, h.oy);
+      if (d > CFG.arm) { h.ox *= CFG.arm / d; h.oy *= CFG.arm / d; const vr = (h.ovx * h.ox + h.ovy * h.oy) / CFG.arm; if (vr > 0) { h.ovx -= h.ox / CFG.arm * vr; h.ovy -= h.oy / CFG.arm * vr; } }
+    }
+    placeHands();
+    h.vx = (h.x - px) / dt; h.vy = (h.y - py) / dt;
+  }
+}
+
+// ===== 生地の物理 =====
+function sim(dt) {
+  const N = P.length, k = CFG;
+  for (const p of P) {
+    p.off = !onBoard(p.x, p.y);
+    if (!p.off && state === 'play') {
+      p.vy += k.slide * dt;
+      const f = Math.exp(-k.fric * dt); p.vx *= f; p.vy *= f;
+    } else {
+      // 台のふちから落ちる
+      const c = centroid(); p.vx += (p.x - c.x) * 2 * dt; p.vy += (p.y - c.y) * 2 * dt + 1.5 * dt;
+    }
+    const sp = Math.hypot(p.vx, p.vy), g = 1 / (1 + k.drag2 * sp * dt); p.vx *= g; p.vy *= g;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+  }
+  if (state === 'fall') return;
+  // となり同士のバネ：伸ばすと、その長さが残る（塑性）。こねるほど、元の長さに戻ろうとする
+  const pf = prog / 100, ks = lerp(k.spring0, k.spring1, pf), round = foldT > 0 ? 9 : lerp(k.round0, k.round1, pf); // たたむ時は、一気に元の長さへ
+  for (const sp of S) {
+    const a = P[sp.a], b = P[sp.b], dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1e-6;
+    const e = (d - sp.rest) / d * 0.5 * ks;
+    a.x += dx * e; a.y += dy * e; b.x -= dx * e; b.y -= dy * e;
+    const st = (d - sp.rest) / sp.rest;
+    if (Math.abs(st) > k.yield) sp.rest += (d - sp.rest) * Math.min(1, k.plastic * dt);
+    sp.rest += (sp.rest0 - sp.rest) * Math.min(1, round * dt);
+    sp.rest = clamp(sp.rest, sp.rest0 * 0.6, sp.rest0 * 4);
+  }
+  // たたむ時：生地がくるっと丸くまとまる（いちばん合う向きで、元の円い形へ寄せる）
+  if (foldT > 0) {
+    const c = centroid(); let sn = 0, cs = 0;
+    for (const p of P) { const dx = p.x - c.x, dy = p.y - c.y; cs += p.q0x * dx + p.q0y * dy; sn += p.q0x * dy - p.q0y * dx; }
+    const th = Math.atan2(sn, cs), co = Math.cos(th), si = Math.sin(th);
+    for (const p of P) { const gx = c.x + co * p.q0x - si * p.q0y, gy = c.y + si * p.q0x + co * p.q0y; p.x += (gx - p.x) * 0.06; p.y += (gy - p.y) * 0.06; }
+  }
+  // 粒どうし
+  const md = k.pr * 2 * 0.92, md2 = md * md;
+  for (let i = 0; i < N; i++) { const a = P[i];
+    for (let j = i + 1; j < N; j++) { const b = P[j];
+      const dx = b.x - a.x, dy = b.y - a.y, d2 = dx * dx + dy * dy;
+      if (d2 < md2 && d2 > 1e-12) { const d = Math.sqrt(d2), o = (md - d) * 0.5 / d; a.x -= dx * o; a.y -= dy * o; b.x += dx * o; b.y += dy * o; }
+    } }
+  // 手
+  for (const h of hands) {
+    // 押さえている生地は、その場から動かない
+    for (const pn of h.pinned) { const p = P[pn.i]; if (!p) continue; p.x = h.x + pn.ox; p.y = h.y + pn.oy; p.vx = p.vy = 0; }
+    const hs = Math.hypot(h.vx, h.vy), R = k.handR + k.pr;
+    let hit = false, hx = 0, hy = 0;
+    for (const p of P) {
+      const dx = p.x - h.x, dy = p.y - h.y, d = Math.hypot(dx, dy);
+      if (d < R && d > 1e-6) { const o = (R - d) / d; p.x += dx * o; p.y += dy * o; p.vx += dx * o / dt * k.transfer; p.vy += dy * o / dt * k.transfer; hit = true; hx = p.x; hy = p.y; }
+    }
+    if (hit && hs > 1.4 && h.hitCd <= 0) { h.hitCd = 0.12; puff(hx, hy, 5 + hs * 2, hs); rumble(50, Math.min(0.5, hs * 0.07), 0.25); shake = Math.max(shake, Math.min(0.15, hs * 0.02)); }
+  }
+}
+
+// こね：押さえて伸ばす → はなすと、たたまれる で1回
+let foldT = 0, baseLen = 99; // baseLen：たたんだ後の、いちばん縮んだ長さ
+function foldNow() {
+  stretched = false; foldT = 0.6; baseLen = 99;
+  for (const sp of S) sp.rest = sp.rest0;
+  const s = shapeInfo();
+  if (s.c.y < CFG.zoneY) {
+    folds++; prog = Math.min(100, folds / CFG.folds * 100);
+    rumble(180, 0.55, 0.6); shake = 0.15; ring(s.c.x, s.c.y, 0.25, '#ffd27a'); ring(s.c.x, s.c.y, 0.4, '#ffd27a'); puff(s.c.x, s.c.y, 16, 2);
+  } else { rumble(90, 0.15, 0.2); ring(s.c.x, s.c.y, 0.2, '#8a6a50'); } // こね場の外でたたんでも、進まない
+}
+function updateKnead() {
+  if (state !== 'play' || spawnT < 0.5) return;
+  const s = shapeInfo();
+  elong = s.len;
+  if (!stretched) baseLen = Math.min(baseLen, s.len);
+  if (!stretched && s.len > baseLen + CFG.stretchAdd) { stretched = true; rumble(80, 0.2, 0.4); ring(s.c.x, s.c.y, 0.2, '#ffffff'); }
+  if (stretched && s.len < baseLen + CFG.stretchAdd * 0.4) stretched = false; // 押さえずに縮んだ時は、数えない
+}
+
+// ===================================================================
+// 3D の見た目
+// ===================================================================
+const K = 5;
+const V = {
+  slopeH: 0.38,       // 台の坂の傾き（奥へ行くほど高い）
+  lift: 0.1, dome: 0.55, ball: 0.2,
+  handLift: 0.3,
+  shoulderH: 1.15,    // 肩の高さ（台の面から）
+};
+const hgt = (x, y) => (CFG.bottom - clamp(y, CFG.top, CFG.bottom + 0.6)) * V.slopeH;  // 奥が高い
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(2, devicePixelRatio)); renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#1c130d'); scene.fog = new THREE.Fog('#1c130d', 20, 40);
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 100);
+addEventListener('resize', () => { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); });
+scene.add(new THREE.HemisphereLight('#fff1dc', '#3a2412', 0.9));
+const sun = new THREE.DirectionalLight('#fff0d8', 2.2);
+sun.position.set(-5, 12, 4); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -9, right: 9, top: 10, bottom: -10, near: 1, far: 35 }); sun.shadow.bias = -0.0005;
+scene.add(sun); scene.add(sun.target);
+
+// ---- 台（坂） ----
+const BW = CFG.side * 2, BH = CFG.bottom - CFG.top, TW = 768, TH = Math.round(TW * BH / BW);
+const bcv = document.createElement('canvas'); bcv.width = TW; bcv.height = TH;
+const bctx = bcv.getContext('2d');
+const boardTex = new THREE.CanvasTexture(bcv); boardTex.colorSpace = THREE.SRGBColorSpace; boardTex.anisotropy = 4;
+const boardGeo = new THREE.PlaneGeometry(BW * K, BH * K, 4, 24); boardGeo.rotateX(-Math.PI / 2);
+boardGeo.translate(0, 0, (CFG.top + CFG.bottom) / 2 * K);
+{ const pos = boardGeo.attributes.position; for (let i = 0; i < pos.count; i++) pos.setY(i, hgt(pos.getX(i) / K, pos.getZ(i) / K) * K); boardGeo.computeVertexNormals(); }
+const boardMesh = new THREE.Mesh(boardGeo, new THREE.MeshStandardMaterial({ map: boardTex, roughness: 0.8 }));
+boardMesh.receiveShadow = true; scene.add(boardMesh);
+{ // 台の厚み
+  const len = Math.hypot(BH * K, (hgt(0, CFG.top) - hgt(0, CFG.bottom)) * K);
+  const slab = new THREE.Mesh(new THREE.BoxGeometry(BW * K + 0.3, 0.4, len + 0.3), new THREE.MeshStandardMaterial({ color: '#6e4a28', roughness: 0.85 }));
+  slab.rotation.x = Math.atan2((hgt(0, CFG.top) - hgt(0, CFG.bottom)) * K, BH * K);
+  slab.position.set(0, (hgt(0, CFG.top) + hgt(0, CFG.bottom)) / 2 * K - 0.3, (CFG.top + CFG.bottom) / 2 * K);
+  slab.receiveShadow = true; scene.add(slab);
+}
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), new THREE.MeshStandardMaterial({ color: '#2a1c12', roughness: 1 }));
+floor.rotation.x = -Math.PI / 2; floor.position.y = -2.5; floor.receiveShadow = true; scene.add(floor);
+
+function drawBoardTex() {
+  const c = bctx;
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  // 台の座標（x: -1..1, y: top..bottom）で描く
+  c.setTransform(TW / BW, 0, 0, TH / BH, TW / 2, -CFG.top * TH / BH);
+  const g = c.createLinearGradient(0, CFG.top, 0, CFG.bottom);
+  g.addColorStop(0, '#d6a86c'); g.addColorStop(1, '#a87645');
+  c.fillStyle = g; c.fillRect(-1, CFG.top, 2, BH);
+  c.strokeStyle = 'rgba(80,45,20,.14)'; c.lineWidth = 0.005;
+  for (let i = -14; i <= 10; i++) { c.beginPath(); c.moveTo(-1, i * 0.1); c.bezierCurveTo(-0.3, i * 0.1 + 0.04, 0.3, i * 0.1 - 0.04, 1, i * 0.1 + 0.02); c.stroke(); }
+  // こね場（奥）
+  const zg = c.createLinearGradient(0, CFG.top, 0, CFG.zoneY);
+  zg.addColorStop(0, 'rgba(255,236,200,.28)'); zg.addColorStop(1, 'rgba(255,236,200,.08)');
+  c.fillStyle = zg; c.fillRect(-1, CFG.top, 2, CFG.zoneY - CFG.top);
+  c.setLineDash([0.03, 0.025]); c.strokeStyle = 'rgba(255,250,235,.6)'; c.lineWidth = 0.008;
+  c.beginPath(); c.moveTo(-0.95, CFG.zoneY); c.lineTo(0.95, CFG.zoneY); c.stroke(); c.setLineDash([]);
+  // こね進み：たたんだ回数の印
+  for (let i = 0; i < CFG.folds; i++) {
+    const x = (i - (CFG.folds - 1) / 2) * 0.16, y = CFG.zoneY - 0.06, on = i < folds;
+    c.fillStyle = on ? '#ffd27a' : 'rgba(255,250,235,.22)';
+    if (on) { c.shadowColor = '#ffb640'; c.shadowBlur = 14; }
+    c.beginPath(); c.arc(x, y, 0.028, 0, Math.PI * 2); c.fill(); c.shadowBlur = 0;
+  }
+  // ふち
+  c.strokeStyle = 'rgba(70,40,15,.6)'; c.lineWidth = 0.02; c.strokeRect(-1, CFG.top, 2, BH);
+  boardTex.needsUpdate = true;
+}
+
+// ---- 生地 ----
+const doughMat = new THREE.MeshStandardMaterial({ color: '#e6d2a8', roughness: 0.9 });
+const MC_S = 3.6;
+const mc = new MarchingCubes(48, doughMat, false, false, 160000);
+mc.scale.setScalar(MC_S); mc.isolation = 80; mc.castShadow = true; mc.receiveShadow = true; scene.add(mc);
+const D0 = new THREE.Color('#d9c49a'), D1 = new THREE.Color('#fff2da');
+let R0 = 0.2;
+function doughY(p) {
+  const q2 = (p.q0x * p.q0x + p.q0y * p.q0y) / (R0 * R0);
+  return hgt(p.x, p.y) * K + V.lift + V.dome * Math.max(0, 1 - q2) * (0.5 + 0.5 / Math.max(1, elong * 0.8)) + (1 - prog / 100) * 0.18 * p.jy - p.drop;
+}
+function updateDough(dt) {
+  const pf = prog / 100;
+  R0 = 0; for (const p of P) R0 = Math.max(R0, Math.hypot(p.q0x, p.q0y)); R0 *= 1.15;
+  for (const p of P) {
+    if (state === 'fall' || !onBoard(p.x, p.y)) { p.dv += 14 * dt; p.drop += p.dv * dt; }
+    else { p.dv = 0; p.drop = Math.max(0, p.drop - 6 * dt); }
+  }
+  mc.visible = state !== 'done';
+  if (!mc.visible) return;
+  const c = centroid(); let cy = 0; for (const p of P) cy += doughY(p); cy /= P.length;
+  const spawnLift = Math.max(0, 1 - spawnT / 0.35) ** 2 * 3;
+  mc.position.set(c.x * K, cy + spawnLift, c.y * K);
+  mc.reset();
+  const inv = 1 / (2 * MC_S);
+  for (const p of P) {
+    const bx = (p.x * K - mc.position.x) * inv + 0.5, by = (doughY(p) + spawnLift - mc.position.y) * inv + 0.5, bz = (p.y * K - mc.position.z) * inv + 0.5;
+    if (bx < 0.03 || bx > 0.97 || by < 0.03 || by > 0.97 || bz < 0.03 || bz > 0.97) continue;
+    const lump = 1 + (p.s - 1) * 3.5 * (1 - pf);
+    mc.addBall(bx, by, bz, (V.ball * inv) ** 2 * 92 * lump, 12);
+  }
+  mc.update();
+  doughMat.color.copy(D0).lerp(D1, pf);
+  doughMat.roughness = 0.92 - 0.5 * pf;
+}
+
+// ---- 体・腕・手（半透明） ----
+const skin = (op, dw = true) => new THREE.MeshStandardMaterial({ color: '#ffd9c2', roughness: 0.55, transparent: true, opacity: op, depthWrite: dw });
+const bodyMat = skin(0.28, false), armMat = skin(0.36, false), handMat = skin(0.62);
+const pinMat = new THREE.MeshStandardMaterial({ color: '#ffc08a', roughness: 0.5, transparent: true, opacity: 0.85, emissive: '#ff8a30', emissiveIntensity: 0.5 });
+const torso = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 20), bodyMat); torso.scale.set(1.55, 0.9, 0.75); scene.add(torso);
+const head = new THREE.Mesh(new THREE.SphereGeometry(0.55, 24, 16), bodyMat); scene.add(head);
+function makeHand3D(h) {
+  const g = new THREE.Group(); scene.add(g);
+  const meshes = [];
+  const palm = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), handMat); palm.scale.set(0.42, 0.15, 0.46); meshes.push(palm); g.add(palm);
+  const fingers = [];
+  for (let f = 0; f < 4; f++) {
+    const pv = new THREE.Group(); pv.position.set((f - 1.5) * 0.17, 0, -0.36); g.add(pv);
+    const len = f === 0 || f === 3 ? 0.22 : 0.28;
+    const geo = new THREE.CapsuleGeometry(0.075, len, 4, 10); geo.translate(0, len / 2 + 0.04, 0); geo.rotateX(-Math.PI / 2);
+    const m = new THREE.Mesh(geo, handMat); pv.add(m); meshes.push(m); fingers.push(pv);
+  }
+  const tp = new THREE.Group(); tp.position.set(-h.side * 0.36, 0, -0.02); tp.rotation.y = h.side * 0.9; g.add(tp);
+  { const geo = new THREE.CapsuleGeometry(0.08, 0.22, 4, 10); geo.translate(0, 0.15, 0); geo.rotateX(-Math.PI / 2); const m = new THREE.Mesh(geo, handMat); tp.add(m); meshes.push(m); }
+  for (const m of meshes) m.castShadow = true;
+  const upper = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.26, 1, 14, 1, true), armMat); scene.add(upper);
+  const fore = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.2, 1, 14, 1, true), armMat); scene.add(fore);
+  const elbow = new THREE.Mesh(new THREE.SphereGeometry(0.2, 14, 10), armMat); scene.add(elbow);
+  const pinRing = new THREE.Mesh(new THREE.RingGeometry(0.5, 0.62, 40), new THREE.MeshBasicMaterial({ color: '#ffb060', transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending }));
+  scene.add(pinRing);
+  h.v3 = { g, meshes, fingers, tp, upper, fore, elbow, pinRing };
+}
+hands.forEach(makeHand3D);
+const _up = new THREE.Vector3(0, 1, 0), _q = new THREE.Quaternion(), _qy = new THREE.Quaternion(), _n = new THREE.Vector3();
+const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _e = new THREE.Vector3(), _d = new THREE.Vector3();
+function placeLimb(mesh, a, b) {
+  mesh.position.copy(a).add(b).multiplyScalar(0.5); mesh.scale.set(1, a.distanceTo(b), 1);
+  mesh.quaternion.setFromUnitVectors(_up, _d.copy(b).sub(a).normalize());
+}
+// 台の面に沿った法線
+const slopeN = new THREE.Vector3(0, BH * K, -(hgt(0, CFG.top) - hgt(0, CFG.bottom)) * K * -1).normalize();
+function updateBody3D() {
+  const by = hgt(body.x, body.y) * K;
+  torso.position.set(body.x * K, by + V.shoulderH - 0.35, body.y * K + 0.55);
+  torso.rotation.x = -0.35;
+  head.position.set(body.x * K, by + V.shoulderH + 0.55, body.y * K + 0.75);
+  for (const h of hands) {
+    const { g, meshes, fingers, tp, upper, fore, elbow, pinRing } = h.v3;
+    const sh = shoulderOf(h), sp = Math.hypot(h.vx, h.vy);
+    const hy = hgt(h.x, h.y) * K + (h.pin ? 0.16 : V.handLift + Math.min(0.35, sp * 0.04));
+    g.position.set(h.x * K, hy, h.y * K);
+    const dx = h.x - sh.x, dy = h.y - sh.y;
+    _qy.setFromAxisAngle(_up, Math.atan2(-dx, -(dy - 0.05)));
+    _q.setFromUnitVectors(_up, slopeN); g.quaternion.copy(_q).multiply(_qy);
+    for (const m of meshes) m.material = h.pin ? pinMat : handMat;
+    pinMat.emissiveIntensity = 0.4 + 0.6 * Math.max(...hands.map(q => q.glow));
+    fingers.forEach(f => { f.rotation.x = -h.curl * 1.35; }); tp.rotation.x = -h.curl * 0.9;
+    // 腕：肩 → ひじ → 手首（ひじは少し上に曲がる）
+    _a.set(sh.x * K, hgt(sh.x, sh.y) * K + V.shoulderH, sh.y * K + 0.4);
+    _b.set(h.x * K, hy + 0.1, h.y * K + 0.3);
+    const L = _a.distanceTo(_b), full = CFG.arm * K * 1.05, bend = Math.sqrt(Math.max(0, (full / 2) ** 2 - (L / 2) ** 2));
+    _e.copy(_a).add(_b).multiplyScalar(0.5); _e.y += bend * 0.8; _e.x += h.side * bend * 0.4;
+    placeLimb(upper, _a, _e); placeLimb(fore, _e, _b); elbow.position.copy(_e);
+    // つかんだ場所の光る輪
+    pinRing.position.set(h.x * K, hgt(h.x, h.y) * K + 0.03, h.y * K); pinRing.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), slopeN);
+    pinRing.material.opacity = h.pin ? 0.5 + 0.4 * h.glow : 0; pinRing.material.color.set(h.pinned.length ? '#ffc060' : '#ffffff');
+  }
+}
+
+// ---- 焼き上がったパン ----
+const bread3 = new THREE.Group(); scene.add(bread3); bread3.visible = false;
+{
+  const b = new THREE.Mesh(new THREE.SphereGeometry(1, 40, 28), new THREE.MeshStandardMaterial({ color: '#c47731', roughness: 0.42 }));
+  b.scale.set(1.05, 0.72, 1); b.castShadow = true; bread3.add(b);
+  const top = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 20, 0, Math.PI * 2, 0, Math.PI * 0.35), new THREE.MeshStandardMaterial({ color: '#8f4c1a', roughness: 0.35 }));
+  top.scale.set(1.06, 0.73, 1.01); bread3.add(top);
+  const cut = new THREE.Mesh(new THREE.TorusGeometry(0.62, 0.07, 8, 32, Math.PI * 0.75), new THREE.MeshStandardMaterial({ color: '#f3cf8a', roughness: 0.7 }));
+  cut.rotation.set(-Math.PI / 2 + 0.45, 0, Math.PI * 0.62); cut.position.y = 0.42; bread3.add(cut);
+}
+const _fly = new THREE.Vector3();
+function updateBread3() {
+  bread3.visible = state === 'done' && !!bread;
+  if (!bread3.visible) return;
+  const u = stT, base = new THREE.Vector3(bread.x * K, hgt(bread.x, bread.y) * K + 0.6, bread.y * K);
+  if (u < 1.0) {
+    const e = Math.min(1, u / 0.35), back = Math.max(0.01, 1 + 2.2 * Math.pow(e - 1, 3) + 1.2 * Math.pow(e - 1, 2));
+    bread3.position.copy(base); bread3.position.y += Math.sin(Math.min(1, u / 0.5) * Math.PI) * 0.8;
+    bread3.scale.setScalar(back); bread3.rotation.set(0, u * 2, Math.sin(u * 8) * 0.1 * (1 - e));
+  } else {
+    const k = Math.min(1, (u - 1.0) / 0.5), ek = k * k;
+    _fly.set(0.9, 0.88, 0.6).unproject(camera);
+    bread3.position.lerpVectors(base, _fly, ek); bread3.position.y += Math.sin(k * Math.PI) * 1.5;
+    bread3.scale.setScalar(1 - ek * 0.85); bread3.rotation.y += 0.25;
+  }
+}
+
+// ---- 演出 ----
+const FXN = 600, fxPos = new Float32Array(FXN * 3), fxCol = new Float32Array(FXN * 3), fxV = new Float32Array(FXN * 3), fxLife = new Float32Array(FXN);
+const fxGeo = new THREE.BufferGeometry();
+fxGeo.setAttribute('position', new THREE.BufferAttribute(fxPos, 3)); fxGeo.setAttribute('color', new THREE.BufferAttribute(fxCol, 3));
+const fxPts = new THREE.Points(fxGeo, new THREE.PointsMaterial({ size: 0.14, vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+fxPts.frustumCulled = false; scene.add(fxPts);
+let fxI = 0; for (let i = 0; i < FXN; i++) fxPos[i * 3 + 1] = -100;
+function emit(x, y, z, vx, vy, vz, life, col) { const i = fxI++ % FXN; fxPos.set([x, y, z], i * 3); fxV.set([vx, vy, vz], i * 3); fxLife[i] = life; fxCol.set([col.r, col.g, col.b], i * 3); }
+const C_FLOUR = new THREE.Color('#fff7e8'), C_GOLD = new THREE.Color('#ffc860');
+const rings = [];
+function ring(x, y, r, col) {
+  const m = new THREE.Mesh(new THREE.RingGeometry(0.92, 1, 64), new THREE.MeshBasicMaterial({ color: col, transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending }));
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), slopeN); m.position.set(x * K, hgt(x, y) * K + 0.12, y * K); m.scale.setScalar(r * K);
+  scene.add(m); rings.push({ m, life: 0.6, max: 0.6, r: r * K });
+}
+function puff(x, y, n, sp) {
+  const by = hgt(x, y) * K + 0.4;
+  for (let i = 0; i < n; i++) { const a = Math.random() * Math.PI * 2, v = rnd(0.8, 2.4) * (0.5 + sp * 0.2); emit(x * K, by, y * K, Math.cos(a) * v, rnd(0.5, 2.5), Math.sin(a) * v, rnd(0.3, 0.7), C_FLOUR); }
+}
+function burst(x, y) {
+  const by = hgt(x, y) * K + 0.8;
+  for (let i = 0; i < 160; i++) { const a = Math.random() * Math.PI * 2, v = rnd(1, 6); emit(x * K, by, y * K, Math.cos(a) * v, rnd(2, 8), Math.sin(a) * v, rnd(0.6, 1.4), i % 2 ? C_GOLD : C_FLOUR); }
+  for (let i = 0; i < 3; i++) setTimeout(() => ring(x, y, 0.15 + i * 0.12, '#ffe1a0'), i * 90);
+}
+let shake = 0, flash = null;
+function updateFx(dt) {
+  for (let i = 0; i < FXN; i++) {
+    if (fxLife[i] <= 0) continue;
+    fxLife[i] -= dt; const k = i * 3, f = Math.exp(-2.2 * dt);
+    fxV[k] *= f; fxV[k + 2] *= f; fxV[k + 1] -= 9 * dt;
+    fxPos[k] += fxV[k] * dt; fxPos[k + 1] += fxV[k + 1] * dt; fxPos[k + 2] += fxV[k + 2] * dt;
+    if (fxLife[i] <= 0) fxPos[k + 1] = -100;
+  }
+  fxGeo.attributes.position.needsUpdate = true; fxGeo.attributes.color.needsUpdate = true;
+  for (const r of rings) { r.life -= dt; r.m.scale.setScalar(r.r + (r.max - r.life) * 1.8); r.m.material.opacity = Math.max(0, r.life / r.max); }
+  for (let i = rings.length - 1; i >= 0; i--) if (rings[i].life <= 0) { scene.remove(rings[i].m); rings[i].m.geometry.dispose(); rings[i].m.material.dispose(); rings.splice(i, 1); }
+  shake *= Math.exp(-10 * dt);
+  const fl = document.getElementById('flash');
+  if (flash) { flash.life -= dt; fl.style.opacity = Math.max(0, flash.life / flash.max) * 0.5; if (flash.life <= 0) flash = null; } else fl.style.opacity = 0;
+}
+
+// ===== 進行 =====
+let madeShown = 0;
+function update(dt) {
+  t += dt; stT += dt; spawnT += dt;
+  const inp = readInput();
+  updateHands(dt, inp);
+  const sub = 3, h = dt / sub;
+  for (let i = 0; i < sub; i++) { stepBody(h); if (state !== 'done') sim(h); }
+  updateKnead(); if (foldT > 0) foldT -= dt;
+  if (state === 'play') {
+    const offN = P.filter(p => p.off).length;
+    failT = offN / P.length > CFG.failFrac ? failT + dt : 0;
+    if (failT > 0.12) startFall();
+    else if (prog >= 100) startDone();
+  } else if (state === 'fall' && stT > 1.1) respawn();
+  else if (state === 'done' && stT > 1.5) { made++; respawn(); }
+  updateDough(dt);
+  updateFx(dt);
+  if (t > 10) document.getElementById('help').style.opacity = 0.35;
+}
+function startFall() {
+  state = 'fall'; stT = 0;
+  for (const h of hands) h.pinned = [];
+  rumble(200, 0.35, 0.2); /* 文字は出さず、すっと落ちるだけ */
+}
+function startDone() {
+  state = 'done'; stT = 0;
+  const c = centroid(); bread = { x: c.x, y: c.y };
+  for (const h of hands) h.pinned = [];
+  burst(c.x, c.y); flash = { life: 0.35, max: 0.35 };
+  rumble(300, 0.7, 0.9); shake = 0.25;
+}
+
+// カメラは、体の後ろから、少し遅れてついていく
+const camPos = new THREE.Vector3(), camLook = new THREE.Vector3();
+let camInit = false;
+function draw(dt = 1 / 60) {
+  drawBoardTex();
+  updateBody3D();
+  updateBread3();
+  const bx = body.x * K * 0.5, bz = body.y * K, by = hgt(body.x, body.y) * K;
+  const wantP = new THREE.Vector3(bx, by + 9.5, bz + 6.0), wantL = new THREE.Vector3(bx * 0.6, by, bz - 6.0);
+  if (!camInit) { camPos.copy(wantP); camLook.copy(wantL); camInit = true; }
+  camPos.lerp(wantP, Math.min(1, dt * 3)); camLook.lerp(wantL, Math.min(1, dt * 3));
+  camera.position.copy(camPos); camera.position.x += (Math.random() - 0.5) * shake; camera.position.y += (Math.random() - 0.5) * shake;
+  camera.lookAt(camLook);
+  sun.target.position.copy(camLook); sun.position.copy(camLook).add(_n.set(-5, 12, 4));
+  if (made !== madeShown) {
+    const el = document.getElementById('made'); el.innerHTML = '';
+    for (let i = 0; i < Math.min(made, 12); i++) { const b = document.createElement('i'); if (i === made - 1) b.className = 'pop'; el.appendChild(b); }
+    madeShown = made;
+  }
+  renderer.render(scene, camera);
+}
+
+// ===== ループ =====
+resetAll(); placeHands();
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = clamp((now - last) / 1000, 0, 1 / 30); last = now;
+  if (!window.__pause && dt > 0) update(dt);
+  draw(dt || 1 / 60);
+}
+requestAnimationFrame(frame);
+
+window.G = {
+  CFG, V, hands, body, scene, camera,
+  get P() { return P; }, get prog() { return prog; }, set prog(v) { prog = v; },
+  get folds() { return folds; }, get state() { return state; }, get made() { return made; }, get elong() { return elong; }, get stretched() { return stretched; },
+  centroid, shapeInfo, respawn, resetAll,
+  tick(n = 1) { for (let i = 0; i < n; i++) update(1 / 60); draw(1 / 60); },
+};
+</script>
+</body>
+</html>
